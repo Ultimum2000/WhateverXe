@@ -11813,6 +11813,32 @@ static void xelpVideoIRQ(void *bridge,uint64_t *events) {
 
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
+ // -wex-noccs (opt-in, #163): keep compute off the Compute Command Streamer.
+ // AppleIntelTGLGraphics' Info.plist sets EnableMultiContext=1, which routes
+ // compute contexts to the CCS. The TGL PRM (Vol 14, "SVSM: Dual Context -
+ // Invalidate hang") requires that the CCS and RCS never run in parallel, and
+ // i915 never uses the CCS on Gen12 LP; Vision/ML compute (mediaanalysisd,
+ // photoanalysisd, Live Text) hangs the GPU here. Rename the only lookup of
+ // the key (populateAccelConfig) so it reads its code default 0 and the driver
+ // logs "Multi-Context (Compute Command Streamer) Disabled!". Matched by
+ // content, patched only if the NUL-terminated key occurs exactly once.
+ // WhateverXeNoCCS: {occurrences, patched}.
+ if(checkKernelArgument("-wex-noccs") && currentGraphics) {
+  static const uint8_t find[]="EnableMultiContext",replace[]="EnableMultiContexX";
+  uint32_t record[2] {};
+  auto base=reinterpret_cast<const uint8_t *>(address);
+  const uint8_t *site=nullptr;
+  for(size_t i=0;size>=sizeof(find) && i<=size-sizeof(find);++i)
+   if(base[i]=='E' && !memcmp(base+i,find,sizeof(find))) {++record[0];site=base+i;}
+  if(record[0]==1) {
+   KernelPatcher::LookupPatch patch {currentGraphics,find,replace,sizeof(find),1};
+   // Lilu's lookup needs a window one byte larger than the pattern.
+   patcher.applyLookupPatch(&patch,const_cast<uint8_t *>(site),sizeof(find)+1);
+   record[1]=patcher.getError()==KernelPatcher::Error::NoError && !memcmp(site,replace,sizeof(replace));
+  }
+  patcher.clearError();
+  IORegistryEntry::getRegistryRoot()->setProperty("WhateverXeNoCCS",record,sizeof(record));
+ }
  // Framebuffer-only mode must never enter the donor accelerator probe.
  // The bring-up payload omits this bundle; also reject it if already present.
  if (!tglAcceleratorRequested) {

@@ -127,6 +127,7 @@
   "-wex-tgl-hold-render-wake": [
     "-tglholdrenderwake"
   ],
+  "-wex-noccs": [],
   "-wex-tc-aux": [
     "-tgltc-aux"
   ],
