@@ -948,6 +948,13 @@ private:
 	static uint32_t wrapTGLFBGetAttr(void *fb, uint32_t attribute, unsigned long *value);
 	mach_vm_address_t orgTGLFBEnable {};
 	static uint32_t wrapTGLFBEnable(void *fb);
+	// Tiger Lake hibernation resume park (-wex-tgl-resume-park).
+	mach_vm_address_t orgTGLPowerRestore {};
+	static void wrapTGLPowerRestore(void *power, bool flag);
+	IOPCIDevice *tglParkPCI {nullptr};
+	IOMemoryMap *tglParkMap {nullptr};
+	bool tglResumeParkRequested {false};
+	uint32_t tglParkCalls {0};
 	mach_vm_address_t orgTGLStreamRequest {};
 	static uint32_t wrapTGLStreamRequest(void *controller, void *request, void *output);
 	mach_vm_address_t orgTGLClientAttribute {};

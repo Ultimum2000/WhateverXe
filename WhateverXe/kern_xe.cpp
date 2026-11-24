@@ -15,6 +15,8 @@
 #include "kern_dsi_native_backing.hpp"
 #include "kern_dsi_native_mode.hpp"
 #include "kern_xe.hpp"
+#include "kern_tgl_resume_park.hpp"
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include "kern_framebuffer_donor.hpp"
 #include "kern_xelp_os.hpp"
 #include "kern_xelp_call_target.hpp"
@@ -4586,6 +4588,10 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 				}
 			}
 			SYSLOG("igfx", "TGL donor path enabled for PCI 8086:%04x, platform 9A490000", pci->configRead16(2));
+			// Opt-in hibernation resume park; the BAR is mapped lazily at wake.
+			tglResumeParkRequested = checkKernelArgument("-wex-tgl-resume-park");
+			if (tglResumeParkRequested && !tglParkPCI) {pci->retain();tglParkPCI = pci;}
+			pci->setProperty("WEXTGLResumeParkRequested", tglResumeParkRequested);
 		} else {
 			SYSLOG("igfx", "TGL experiment rejected: kernel or physical PCI identity mismatch");
 		}
@@ -13475,6 +13481,13 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 				IORegistryEntry::getRegistryRoot()->setProperty("TGLWEGRouteFBEnable", routed);
 				patcher.clearError();
 			}
+			// Display 13 owns restorePowerWellsState through its lifecycle hooks.
+			if (tglResumeParkRequested && tglParkPCI && !display13FramebufferRequested) {
+				KernelPatcher::RouteRequest route("__ZN19AppleIntelPowerWell22restorePowerWellsStateEb", wrapTGLPowerRestore, orgTGLPowerRestore);
+				const bool routed = patcher.routeMultiple(index, &route, 1, address, size);
+				IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLResumeParkRouted", routed);
+				patcher.clearError();
+			}
 			{
 				KernelPatcher::RouteRequest observe("__ZN21AppleIntelFramebuffer12getAttributeEjPm", wrapTGLFBGetAttr, orgTGLFBGetAttr);
 				const bool routed = patcher.routeMultiple(index, &observe, 1, address, size);
@@ -18451,6 +18464,60 @@ uint32_t XE::wrapTGLFBEnable(void *fb) {
 	tglTrace(12, id, true, 0, 0, r, 0);
 	tglSnapshotFB(fb);
 	return r;
+}
+
+namespace {
+// MMIO access for TGLResumePark: reads anywhere in the BAR, writes only to the
+// park's allowlist (a register outside it stops the park as Denied).
+struct TGLParkIO {
+	IOMemoryMap *map;
+	uint32_t read(uint32_t r) {
+		return *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + r);
+	}
+	bool write(uint32_t r, uint32_t v) {
+		if (!TGLResumePark::allowed(r)) return false;
+		*reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + r) = v;
+		return true;
+	}
+	void delay() { IODelay(100); }
+};
+}
+
+// AppleIntelPowerWell::restorePowerWellsState runs from prepareToExitSleep,
+// before the native display resume. On a hibernation wake (the root domain's
+// IOHibernateState is kIOHibernateStateWakingFromHibernate = 2, which XNU
+// leaves set for post-wake code) park the firmware's resume-preview scanout
+// first. Every call publishes a record, parked or not.
+void XE::wrapTGLPowerRestore(void *power, bool flag) {
+	auto self = callbackXE;
+	const auto call = __sync_add_and_fetch(&self->tglParkCalls, 1);
+	uint32_t state = UINT32_MAX;
+	if (auto root = IOService::getPMRootDomain())
+		if (auto data = OSDynamicCast(OSData, root->getProperty("IOHibernateState")))
+			if (data->getLength() >= sizeof(uint32_t))
+				state = *static_cast<const uint32_t *>(data->getBytesNoCopy());
+	// {version, call, flag, hibernateState, status, stage, writes, port, lastReg,
+	//  expected, observed, conf, trans, buffer, clock, transport, planes, planeCtl}
+	uint32_t record[18] {1, call, flag, state, UINT32_MAX};
+	if (state == 2) {
+		if (!self->tglParkMap && self->tglParkPCI)
+			self->tglParkMap = self->tglParkPCI->mapDeviceMemoryWithRegister(0x10, kIOMapInhibitCache);
+		if (self->tglParkMap && self->tglParkMap->getLength() >= 0x80000) {
+			TGLParkIO io {self->tglParkMap};
+			const auto park = TGLResumePark::park(io);
+			const uint32_t values[] {static_cast<uint32_t>(park.status), park.stage, park.writes, park.port,
+				park.lastReg, park.expected, park.observed, park.conf, park.trans, park.buffer, park.clock,
+				park.transport, park.planes, park.planeCtl};
+			memcpy(record + 4, values, sizeof(values));
+		} else {
+			record[4] = 0xFFFF0001; // no MMIO map
+		}
+	}
+	char key[40];
+	snprintf(key, sizeof(key), "WEXTGLResumeParkCall%u", call < 16 ? call : 16);
+	IORegistryEntry::getRegistryRoot()->setProperty(key, record, sizeof(record));
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLResumeParkLast", record, sizeof(record));
+	FunctionCast(wrapTGLPowerRestore, self->orgTGLPowerRestore)(power, flag);
 }
 
 uint32_t XE::wrapTGLFBGetAttr(void *fb, uint32_t attribute, unsigned long *value) {
