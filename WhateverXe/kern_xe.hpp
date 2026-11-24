@@ -955,6 +955,20 @@ private:
 	IOMemoryMap *tglParkMap {nullptr};
 	bool tglResumeParkRequested {false};
 	uint32_t tglParkCalls {0};
+	// After a completed park, native enable of the VBL interrupt can arrive
+	// before the framebuffer has a display path and is refused; replay it
+	// once the native pipe enable has configured VBL for that framebuffer.
+	mach_vm_address_t orgTGLSetInterruptState {};
+	static uint32_t wrapTGLSetInterruptState(void *controller, void *ref, uint32_t state, void *fb);
+	mach_vm_address_t orgTGLConfigureVBL {};
+	static uint64_t wrapTGLConfigureVBL(void *controller, void *fb, void *path, bool enable, bool getLock);
+	struct TGLParkRearm {
+		bool armed {}, pending {};
+		void *controller {}, *ref {}, *fb {};
+		uint32_t state {};
+		uint32_t refused {}, cancelled {}, replays {}, lastReplay {UINT32_MAX}, configureSeen {};
+	} tglParkRearm;
+	void tglPublishParkRearm();
 	mach_vm_address_t orgTGLStreamRequest {};
 	static uint32_t wrapTGLStreamRequest(void *controller, void *request, void *output);
 	mach_vm_address_t orgTGLClientAttribute {};

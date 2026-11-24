@@ -13483,8 +13483,12 @@ bool XE::processKextFull(KernelPatcher &patcher, size_t index, mach_vm_address_t
 			}
 			// Display 13 owns restorePowerWellsState through its lifecycle hooks.
 			if (tglResumeParkRequested && tglParkPCI && !display13FramebufferRequested) {
-				KernelPatcher::RouteRequest route("__ZN19AppleIntelPowerWell22restorePowerWellsStateEb", wrapTGLPowerRestore, orgTGLPowerRestore);
-				const bool routed = patcher.routeMultiple(index, &route, 1, address, size);
+				KernelPatcher::RouteRequest routes[] {
+					{"__ZN19AppleIntelPowerWell22restorePowerWellsStateEb", wrapTGLPowerRestore, orgTGLPowerRestore},
+					{"__ZN31AppleIntelFramebufferController19hwSetInterruptStateEPvjP21AppleIntelFramebuffer", wrapTGLSetInterruptState, orgTGLSetInterruptState},
+					{"__ZN31AppleIntelFramebufferController23hwConfigureVBLInterruptEP21AppleIntelFramebufferP21AppleIntelDisplayPathbb", wrapTGLConfigureVBL, orgTGLConfigureVBL},
+				};
+				const bool routed = patcher.routeMultiple(index, routes, arrsize(routes), address, size);
 				IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLResumeParkRouted", routed);
 				patcher.clearError();
 			}
@@ -18517,7 +18521,56 @@ void XE::wrapTGLPowerRestore(void *power, bool flag) {
 	snprintf(key, sizeof(key), "WEXTGLResumeParkCall%u", call < 16 ? call : 16);
 	IORegistryEntry::getRegistryRoot()->setProperty(key, record, sizeof(record));
 	IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLResumeParkLast", record, sizeof(record));
+	// Arm the VBL re-arm only for a wake whose firmware scanout was parked.
+	auto &rearm = self->tglParkRearm;
+	rearm.armed = state == 2 && record[4] == static_cast<uint32_t>(TGLResumePark::Status::Complete);
+	rearm.pending = false;
+	self->tglPublishParkRearm();
 	FunctionCast(wrapTGLPowerRestore, self->orgTGLPowerRestore)(power, flag);
+}
+
+void XE::tglPublishParkRearm() {
+	const auto &r = tglParkRearm;
+	uint32_t record[] {1, r.armed, r.pending, r.state, r.refused, r.cancelled, r.replays, r.lastReplay, r.configureSeen};
+	IORegistryEntry::getRegistryRoot()->setProperty("WEXTGLResumeParkRearm", record, sizeof(record));
+}
+
+// AppleIntelFramebuffer::setInterruptState lands here. Without a display path
+// (fb+0x49E8/0x4A00) the native call returns kIOReturnUnsupported and keeps no
+// record, so after a park the VBL enable that IOFramebuffer issues on wake is
+// lost for good and every flip logs "Flip called without enabling VBL".
+// Remember that refused enable; a later disable for the same ref cancels it.
+uint32_t XE::wrapTGLSetInterruptState(void *controller, void *ref, uint32_t state, void *fb) {
+	auto self = callbackXE;
+	const auto r = FunctionCast(wrapTGLSetInterruptState, self->orgTGLSetInterruptState)(controller, ref, state, fb);
+	auto &rearm = self->tglParkRearm;
+	if (rearm.armed) {
+		if (r == kIOReturnUnsupported && state) {
+			rearm.pending = true;rearm.controller = controller;rearm.ref = ref;rearm.fb = fb;rearm.state = state;
+			++rearm.refused;self->tglPublishParkRearm();
+		} else if (rearm.pending && !state && ref == rearm.ref && fb == rearm.fb) {
+			rearm.pending = false;++rearm.cancelled;self->tglPublishParkRearm();
+		}
+	}
+	return r;
+}
+
+// The native pipe enable configures this framebuffer's VBL interrupt once its
+// display path exists. Replay the refused enable right after, but only when
+// the caller did not hold the interrupt lock (getLock): setInterruptState
+// takes that lock itself.
+uint64_t XE::wrapTGLConfigureVBL(void *controller, void *fb, void *path, bool enable, bool getLock) {
+	auto self = callbackXE;
+	const auto r = FunctionCast(wrapTGLConfigureVBL, self->orgTGLConfigureVBL)(controller, fb, path, enable, getLock);
+	auto &rearm = self->tglParkRearm;
+	if (rearm.armed && rearm.pending && enable && getLock && fb == rearm.fb && controller == rearm.controller) {
+		++rearm.configureSeen;
+		const auto replay = FunctionCast(wrapTGLSetInterruptState, self->orgTGLSetInterruptState)(rearm.controller, rearm.ref, rearm.state, rearm.fb);
+		rearm.lastReplay = replay;++rearm.replays;
+		if (replay == kIOReturnSuccess) {rearm.pending = false;rearm.armed = false;}
+		self->tglPublishParkRearm();
+	}
+	return r;
 }
 
 uint32_t XE::wrapTGLFBGetAttr(void *fb, uint32_t attribute, unsigned long *value) {
