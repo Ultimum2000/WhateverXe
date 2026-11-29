@@ -581,6 +581,121 @@ bool tglEarlyReadSerialize(void *,void *,OSSerialize *serializer) {
  auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
  const bool ok=data->serialize(serializer);data->release();return ok;
 }
+// Flight recorder (-wex-recorder, opt-in; workplan 2026-11-29 item 1): a
+// fixed-size binary ring of GPU events so a wedge leaves evidence behind
+// instead of only a watchdog panic. Producers (host-RPS answers, video IRQ)
+// only append 32-byte records with an atomic index bump: no locks, no
+// allocation, no formatting on those paths. A thread-context publisher
+// formats the ring as plain text into the "WhateverXeFlightRecorder"
+// registry property; "WhateverXeFlightRecorderHead" carries the counters
+// {schema, total, dropped, stalls, publishes, lastIRQns, stallActive,
+// bootFlags}. Record kinds: BOOT a=boot-arg flag bits (1 noccs, 2 recorder,
+// 4 gtgov, 8 fliptrace, 16 disablegfxfirmware) b=format version; RPS
+// a=requested b=answered extra=host-RPS call count; IRQ a=event mask;
+// GAP extra=IRQ silence ns; STALL a=silence ms extra=silence ns.
+static constexpr uint32_t wexRecVersion=1, wexRecSlots=1024;
+static constexpr uint64_t wexRecGapNS=250000000; // 250 ms of IRQ silence
+static constexpr size_t wexRecTextCap=192*1024;
+struct WexRecEntry {uint64_t time;uint32_t kind,a,b;uint64_t extra;};
+static WexRecEntry wexRecRing[wexRecSlots] {};
+static char wexRecText[wexRecTextCap];
+static uint64_t wexRecTotal {}, wexRecStalls {}, wexRecPublishes {}, wexRecLastIRQ {};
+static uint32_t wexRecLastMask {}, wexRecLastAnswered {}, wexRecStallOn {};
+static uint32_t wexRecPublishDue {}, wexRecPublishing {}, wexRecBootFlags {};
+static int32_t wexRecState {-1}; // -1 unresolved, 0 off, 1 on
+static uint64_t wexRecNow() {
+ uint64_t t {}, ns {}; clock_get_uptime(&t); absolutetime_to_nanoseconds(t,&ns); return ns;
+}
+static bool wexRecOn() { return __atomic_load_n(&wexRecState,__ATOMIC_RELAXED)==1; }
+static void wexRecWrite(uint32_t kind,uint32_t a,uint32_t b,uint64_t extra) {
+ const uint64_t slot=__atomic_fetch_add(&wexRecTotal,1ULL,__ATOMIC_RELAXED);
+ wexRecRing[slot%wexRecSlots]=WexRecEntry {wexRecNow(),kind,a,b,extra};
+ if(!((slot+1)%4096))__atomic_store_n(&wexRecPublishDue,1U,__ATOMIC_RELAXED);
+}
+static const char *wexRecKindName(uint32_t kind) {
+ switch(kind) {
+  case 1: return "BOOT";
+  case 2: return "RPS";
+  case 3: return "IRQ";
+  case 4: return "GAP";
+  case 5: return "STALL";
+ }
+ return "?";
+}
+static void wexRecPublish() {
+ if(__atomic_exchange_n(&wexRecPublishing,1U,__ATOMIC_RELAXED))return;
+ __atomic_store_n(&wexRecPublishDue,0U,__ATOMIC_RELAXED);
+ const uint64_t total=__atomic_load_n(&wexRecTotal,__ATOMIC_RELAXED);
+ const uint64_t shown=total<wexRecSlots?total:wexRecSlots, first=total-shown;
+ const uint64_t publishes=__atomic_fetch_add(&wexRecPublishes,1ULL,__ATOMIC_RELAXED)+1;
+ const uint32_t flags=wexRecBootFlags;
+ char line[192]; size_t off=0; bool cut=false;
+ auto cat=[&](int n) {
+  if(n<=0 || cut)return;
+  const size_t len=static_cast<size_t>(n)<sizeof(line)?static_cast<size_t>(n):sizeof(line)-1;
+  if(off+len+40>=wexRecTextCap) {cut=true;return;}
+  memcpy(wexRecText+off,line,len); off+=len;
+ };
+ cat(snprintf(line,sizeof(line),"WhateverXeFlightRecorder schema %u\n",wexRecVersion));
+ cat(snprintf(line,sizeof(line),"boot flags 0x%02x: noccs=%u recorder=%u gtgov=%u fliptrace=%u disablegfxfirmware=%u\n",
+  flags,(flags&1)?1u:0u,(flags&2)?1u:0u,(flags&4)?1u:0u,(flags&8)?1u:0u,(flags&16)?1u:0u));
+ cat(snprintf(line,sizeof(line),"records total=%llu shown=%llu dropped=%llu stalls=%llu publishes=%llu\n",
+  (unsigned long long)total,(unsigned long long)shown,(unsigned long long)(total-shown),
+  (unsigned long long)__atomic_load_n(&wexRecStalls,__ATOMIC_RELAXED),(unsigned long long)publishes));
+ cat(snprintf(line,sizeof(line),"seq time_ns kind a b extra\n"));
+ for(uint64_t seq=first;seq<total && !cut;++seq) {
+  const WexRecEntry e=wexRecRing[seq%wexRecSlots];
+  cat(snprintf(line,sizeof(line),"%llu %llu %s %u %u %llu\n",(unsigned long long)seq,
+   (unsigned long long)e.time,wexRecKindName(e.kind),e.a,e.b,(unsigned long long)e.extra));
+ }
+ if(cut) { const char mark[]="# truncated: text cap reached\n"; memcpy(wexRecText+off,mark,sizeof(mark)-1); off+=sizeof(mark)-1; }
+ auto root=IORegistryEntry::getRegistryRoot();
+ root->setProperty("WhateverXeFlightRecorder",wexRecText,static_cast<unsigned>(off));
+ uint64_t q[8] {wexRecVersion,total,total-shown,__atomic_load_n(&wexRecStalls,__ATOMIC_RELAXED),
+  publishes,__atomic_load_n(&wexRecLastIRQ,__ATOMIC_RELAXED),
+  __atomic_load_n(&wexRecStallOn,__ATOMIC_RELAXED),flags};
+ root->setProperty("WhateverXeFlightRecorderHead",q,sizeof(q));
+ __atomic_store_n(&wexRecPublishing,0U,__ATOMIC_RELAXED);
+}
+static void wexRecResolve() {
+ if(__atomic_load_n(&wexRecState,__ATOMIC_RELAXED)>=0)return;
+ uint32_t flags=0;
+ if(checkKernelArgument("-wex-noccs"))flags|=1;
+ if(checkKernelArgument("-wex-recorder"))flags|=2;
+ if(checkKernelArgument("-wex-gtgov"))flags|=4;
+ if(checkKernelArgument("-wex-fliptrace"))flags|=8;
+ if(checkKernelArgument("-disablegfxfirmware"))flags|=16;
+ if(flags&2)wexRecBootFlags=flags;
+ if(__atomic_exchange_n(&wexRecState,(flags&2)?1:0,__ATOMIC_RELAXED)!=-1)return;
+ if(flags&2)wexRecWrite(1,flags,wexRecVersion,0);
+}
+static void wexRecRPS(uint32_t requested,uint32_t answered,uint64_t calls) {
+ if(answered!=__atomic_load_n(&wexRecLastAnswered,__ATOMIC_RELAXED) || !(calls%1024)) {
+  __atomic_store_n(&wexRecLastAnswered,answered,__ATOMIC_RELAXED);
+  wexRecWrite(2,requested,answered,calls);
+ }
+ // Stall suspect: RPS answers keep arriving while the video IRQ is silent.
+ // Emit once per stall; the IRQ path re-arms by clearing wexRecStallOn.
+ const uint64_t last=__atomic_load_n(&wexRecLastIRQ,__ATOMIC_RELAXED);
+ if(last) {
+  const uint64_t now=wexRecNow();
+  if(now>last && now-last>wexRecGapNS &&
+   !__atomic_exchange_n(&wexRecStallOn,1U,__ATOMIC_RELAXED)) {
+   __atomic_fetch_add(&wexRecStalls,1ULL,__ATOMIC_RELAXED);
+   wexRecWrite(5,static_cast<uint32_t>((now-last)/1000000),0,now-last);
+   wexRecPublish();
+  }
+ }
+ if(__atomic_load_n(&wexRecPublishDue,__ATOMIC_RELAXED))wexRecPublish();
+}
+static void wexRecIRQ(uint32_t mask) {
+ const uint64_t now=wexRecNow();
+ const uint64_t last=__atomic_load_n(&wexRecLastIRQ,__ATOMIC_RELAXED);
+ if(last && now>last && now-last>wexRecGapNS)wexRecWrite(4,0,0,now-last);
+ __atomic_store_n(&wexRecLastIRQ,now,__ATOMIC_RELAXED);
+ __atomic_store_n(&wexRecStallOn,0U,__ATOMIC_RELAXED);
+ if(mask!=__atomic_exchange_n(&wexRecLastMask,mask,__ATOMIC_RELAXED))wexRecWrite(3,mask,0,0);
+}
 // r285: the exact donor pmNotify is an Unsupported stub. Fulfill only the
 // non-GuC frequency query, preserving the native writer/timer/idle transitions.
 uintptr_t tglOriginalPMNotify {};
@@ -609,6 +724,12 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
      __atomic_store_n(&tglHostRPSCap,caps,__ATOMIC_RELAXED);
      __atomic_store_n(&tglHostRPSLast,encoded,__ATOMIC_RELAXED);
      __atomic_fetch_add(&tglHostRPSAnswered,1ULL,__ATOMIC_RELAXED);
+     // The recorder resolves lazily here, in thread context: the BOOT
+     // fingerprint lands as record zero because no producer records
+     // while the state is unresolved, and the IRQ path only reads it.
+     wexRecResolve();
+     if(wexRecOn())wexRecRPS(*reinterpret_cast<uint32_t *>(c+0xec8),encoded,
+      __atomic_load_n(&tglHostRPSCalls,__ATOMIC_RELAXED));
      return 0;
     }
    }
@@ -3951,7 +4072,11 @@ void XE::selectProfile(const XELP::Profile &profile) {
     }
 }
 
-void XE::deinit() {}
+void XE::deinit() {
+ // Best-effort final flight-recorder flush: the registry copy is the only
+ // one that can outlive the session, so publish once more when enabled.
+ if(wexRecOn())wexRecPublish();
+}
 
 Display13OutputWiring XE::display13BoardWiring(IOService *provider) {
     auto property=provider->getProperty("xelp-hdmi-wiring");
@@ -11808,6 +11933,7 @@ static void xelpVideoIRQ(void *bridge,uint64_t *events) {
   xelpIRQArm();
  }
  IOSimpleLockUnlockEnableInterrupt(xelpIRQLock,prior);
+ if(wexRecOn())wexRecIRQ(static_cast<uint32_t>(*events));
 }
 }
 
