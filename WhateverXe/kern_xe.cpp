@@ -692,6 +692,17 @@ static void wexRecPublish() {
  root->setProperty("WhateverXeFlightRecorderHead",q,sizeof(q));
  __atomic_store_n(&wexRecPublishing,0U,__ATOMIC_RELAXED);
 }
+// The publisher formats ~192 KB and replaces a registry property, which
+// allocates and frees and so may block. The RPS hook also runs from the
+// CSB element-switch interrupt path (2026-12-01 panic: "Invalid attempt to
+// wait while running the idle thread" from wexRecPublish), so producers
+// never publish inline: they mark the ring due and kick this thread call.
+static thread_call_t wexRecCall {};
+static void wexRecPublishCall(thread_call_param_t,thread_call_param_t) { wexRecPublish(); }
+static void wexRecKick() {
+ __atomic_store_n(&wexRecPublishDue,1U,__ATOMIC_RELAXED);
+ if(wexRecCall)thread_call_enter(wexRecCall); // interrupt-safe; ONCE coalesces
+}
 static void wexRecResolve() {
  if(__atomic_load_n(&wexRecState,__ATOMIC_RELAXED)>=0)return;
  uint32_t flags=0;
@@ -718,10 +729,10 @@ static void wexRecRPS(uint32_t requested,uint32_t answered,uint64_t calls) {
    !__atomic_exchange_n(&wexRecStallOn,1U,__ATOMIC_RELAXED)) {
    __atomic_fetch_add(&wexRecStalls,1ULL,__ATOMIC_RELAXED);
    wexRecWrite(5,static_cast<uint32_t>((now-last)/1000000),0,now-last);
-   wexRecPublish();
+   wexRecKick();
   }
  }
- if(__atomic_load_n(&wexRecPublishDue,__ATOMIC_RELAXED))wexRecPublish();
+ if(__atomic_load_n(&wexRecPublishDue,__ATOMIC_RELAXED))wexRecKick();
 }
 static void wexRecIRQ(uint32_t mask) {
  const uint64_t now=wexRecNow();
@@ -759,9 +770,10 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
      __atomic_store_n(&tglHostRPSCap,caps,__ATOMIC_RELAXED);
      __atomic_store_n(&tglHostRPSLast,encoded,__ATOMIC_RELAXED);
      __atomic_fetch_add(&tglHostRPSAnswered,1ULL,__ATOMIC_RELAXED);
-     // The recorder resolves lazily here, in thread context: the BOOT
-     // fingerprint lands as record zero because no producer records
-     // while the state is unresolved, and the IRQ path only reads it.
+     // The recorder resolves lazily here. This hook runs in thread context
+     // AND from the CSB interrupt path, so it only appends and kicks the
+     // publisher thread call; the BOOT fingerprint still lands as record
+     // zero because no producer records while the state is unresolved.
      wexRecResolve();
      if(wexRecOn())wexRecRPS(*reinterpret_cast<uint32_t *>(c+0xec8),encoded,
       __atomic_load_n(&tglHostRPSCalls,__ATOMIC_RELAXED));
@@ -4052,6 +4064,9 @@ extern "C" __attribute__((naked, used)) void tglGuCDMAWriteBridge() {
 
 void XE::init() {
     callbackXE = this;
+    if(checkKernelArgument("-wex-recorder"))
+        wexRecCall=thread_call_allocate_with_options(wexRecPublishCall,nullptr,
+            THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
     // Register notifications before Lilu closes registration. Actual family
     // selection waits for published PCI config space in processKernel.
     lilu.onKextLoadForce(&kextAppleIntelTGLCompat);
@@ -4110,6 +4125,11 @@ void XE::selectProfile(const XELP::Profile &profile) {
 void XE::deinit() {
  // Best-effort final flight-recorder flush: the registry copy is the only
  // one that can outlive the session, so publish once more when enabled.
+ if(wexRecCall) {
+  thread_call_cancel_wait(wexRecCall);
+  thread_call_free(wexRecCall);
+  wexRecCall=nullptr;
+ }
  if(wexRecOn())wexRecPublish();
 }
 
