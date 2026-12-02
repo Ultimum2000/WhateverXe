@@ -115,6 +115,7 @@
     "-display13trace",
     "-n97displaytrace"
   ],
+  "-wex-tgl-edp-keep": [],
   "-wex-tgl-off": [
     "-igfxtgloff"
   ],
@@ -127,6 +128,10 @@
   "-wex-tgl-hold-render-wake": [
     "-tglholdrenderwake"
   ],
+  "-wex-noccs": [],
+  "-wex-recorder": [],
+  "-wex-gtgov": [],
+  "-wex-fliptrace": [],
   "-wex-tc-aux": [
     "-tgltc-aux"
   ],
