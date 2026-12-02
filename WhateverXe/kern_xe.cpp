@@ -703,6 +703,16 @@ static void wexRecKick() {
  __atomic_store_n(&wexRecPublishDue,1U,__ATOMIC_RELAXED);
  if(wexRecCall)thread_call_enter(wexRecCall); // interrupt-safe; ONCE coalesces
 }
+// Arm the publisher once, from thread context only: XE::processKernel
+// calls this before any hook is installed. XE::init deliberately does
+// not allocate here — the boot_arguments harness splices init and
+// executes it against stubs, and this codebase arms its thread calls
+// from install-path code (the XELP IRQ retry call is the precedent).
+static void wexRecArm() {
+ if(wexRecCall)return;
+ wexRecCall=thread_call_allocate_with_options(wexRecPublishCall,nullptr,
+  THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+}
 static void wexRecResolve() {
  if(__atomic_load_n(&wexRecState,__ATOMIC_RELAXED)>=0)return;
  uint32_t flags=0;
@@ -4064,9 +4074,6 @@ extern "C" __attribute__((naked, used)) void tglGuCDMAWriteBridge() {
 
 void XE::init() {
     callbackXE = this;
-    if(checkKernelArgument("-wex-recorder"))
-        wexRecCall=thread_call_allocate_with_options(wexRecPublishCall,nullptr,
-            THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
     // Register notifications before Lilu closes registration. Actual family
     // selection waits for published PCI config space in processKernel.
     lilu.onKextLoadForce(&kextAppleIntelTGLCompat);
@@ -4602,6 +4609,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	// This must precede tglLoadHDMIWiring, tglPrepareMMIOUC and TGL FIA reads.
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
+	if(checkKernelArgument("-wex-recorder"))wexRecArm();
     // ADLP_LOAD_ONLY_KERNEL: do not enter TGL MMIO/FIA, bootstrap or VM setup.
     const auto physicalEntry=XELP::deviceEntry(xeProfile.identity);
     adlpLoadOnly=physicalEntry && xeProfile.mobileDisplay13() &&
