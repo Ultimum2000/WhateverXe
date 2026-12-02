@@ -628,7 +628,8 @@ bool tglEarlyReadSerialize(void *,void *,OSSerialize *serializer) {
 // 4 gtgov, 8 fliptrace, 16 disablegfxfirmware) b=format version; RPS
 // a=requested b=answered extra=host-RPS call count; IRQ a=event mask;
 // GAP extra=IRQ silence ns; STALL a=silence ms extra=silence ns.
-static constexpr uint32_t wexRecVersion=1, wexRecSlots=1024;
+// Schema 2 adds SNAP records (hang capture, see wexHangSnap).
+static constexpr uint32_t wexRecVersion=2, wexRecSlots=1024;
 static constexpr uint64_t wexRecGapNS=250000000; // 250 ms of IRQ silence
 static constexpr size_t wexRecTextCap=192*1024;
 struct WexRecEntry {uint64_t time;uint32_t kind,a,b;uint64_t extra;};
@@ -654,6 +655,7 @@ static const char *wexRecKindName(uint32_t kind) {
   case 3: return "IRQ";
   case 4: return "GAP";
   case 5: return "STALL";
+  case 6: return "SNAP";
  }
  return "?";
 }
@@ -699,6 +701,13 @@ static void wexRecPublish() {
 // never publish inline: they mark the ring due and kick this thread call.
 static thread_call_t wexRecCall {};
 static void wexRecPublishCall(thread_call_param_t,thread_call_param_t) { wexRecPublish(); }
+// Hang capture (schema 2): on each STALL onset, a separate thread call takes
+// a read-only snapshot of the render CSB (HWSP memory, no MMIO) and a few
+// display registers, so a scanline-wait park leaves its cause behind. It
+// never writes MMIO, takes forcewake, or changes power state. Defined after
+// the CSB12 engine table; bounded per boot.
+static thread_call_t wexHangCall {};
+static void wexHangSnapCall(thread_call_param_t,thread_call_param_t);
 static void wexRecKick() {
  __atomic_store_n(&wexRecPublishDue,1U,__ATOMIC_RELAXED);
  if(wexRecCall)thread_call_enter(wexRecCall); // interrupt-safe; ONCE coalesces
@@ -711,6 +720,8 @@ static void wexRecKick() {
 static void wexRecArm() {
  if(wexRecCall)return;
  wexRecCall=thread_call_allocate_with_options(wexRecPublishCall,nullptr,
+  THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+ wexHangCall=thread_call_allocate_with_options(wexHangSnapCall,nullptr,
   THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
 }
 static void wexRecResolve() {
@@ -739,6 +750,7 @@ static void wexRecRPS(uint32_t requested,uint32_t answered,uint64_t calls) {
    !__atomic_exchange_n(&wexRecStallOn,1U,__ATOMIC_RELAXED)) {
    __atomic_fetch_add(&wexRecStalls,1ULL,__ATOMIC_RELAXED);
    wexRecWrite(5,static_cast<uint32_t>((now-last)/1000000),0,now-last);
+   if(wexHangCall)thread_call_enter(wexHangCall); // interrupt-safe; snapshot runs in thread context
    wexRecKick();
   }
  }
@@ -4132,6 +4144,11 @@ void XE::selectProfile(const XELP::Profile &profile) {
 void XE::deinit() {
  // Best-effort final flight-recorder flush: the registry copy is the only
  // one that can outlive the session, so publish once more when enabled.
+ if(wexHangCall) {
+  thread_call_cancel_wait(wexHangCall);
+  thread_call_free(wexHangCall);
+  wexHangCall=nullptr;
+ }
  if(wexRecCall) {
   thread_call_cancel_wait(wexRecCall);
   thread_call_free(wexRecCall);
@@ -16257,6 +16274,61 @@ struct TGLCSBIO {
   __asm__ volatile("mfence" ::: "memory");
  }
 };
+
+// Hang capture body (thread context only; armed from wexRecArm, entered on
+// STALL onset). SNAP records: a = tag, b = value, extra = snapshot number.
+//   tag 0x01 render CSB software head, 0x02 HWSP tail, 0x03 engine consumed,
+//   0x1nn pending (undrained) CSB entry in slot nn: b = kind | detail<<8 |
+//         semaphoreMode<<16, extra = raw entry (the snapshot number is the
+//         preceding 0x01 record's extra),
+//   other tags = display register offset, b = its value; PIPEDSL and
+//   PIPE_FRMCOUNT are read twice 2 ms apart to show whether pipe A runs.
+// Reads only: HWSP is ordinary memory; display registers need no forcewake.
+// No MMIO writes, no allocation, no registry work (the publisher thread call
+// carries the records out), no power-state change. At most 32 per boot.
+static uint32_t wexHangSnaps {};
+static void wexHangSnapCall(thread_call_param_t,thread_call_param_t) {
+ if(!wexRecOn())return;
+ const uint32_t n=__atomic_fetch_add(&wexHangSnaps,1U,__ATOMIC_RELAXED)+1;
+ if(n>32)return;
+ const auto &e=tglCSBEngines[0];
+ auto streamer=static_cast<uint8_t *>(e.streamer);
+ volatile uint8_t *hwsp=nullptr, *bar=nullptr;
+ if(streamer) {
+  hwsp=*reinterpret_cast<volatile uint8_t **>(streamer+0x68);
+  auto owner=*reinterpret_cast<uint8_t **>(streamer+0x10);
+  if(owner)bar=*reinterpret_cast<volatile uint8_t **>(owner+0x1240);
+ }
+ if(hwsp && !(reinterpret_cast<uintptr_t>(hwsp)&63)) {
+  const uint32_t head=e.state.head, tail=*reinterpret_cast<volatile uint32_t *>(hwsp+0xBC);
+  wexRecWrite(6,0x01,head,n);
+  wexRecWrite(6,0x02,tail,n);
+  wexRecWrite(6,0x03,static_cast<uint32_t>(e.consumed),n);
+  if(head<TGLCSB::Capacity && tail<TGLCSB::Capacity)
+   for(uint32_t i=head;i!=tail;) {
+    i=i+1==TGLCSB::Capacity ? 0 : i+1;
+    const uint64_t raw=*reinterpret_cast<volatile uint64_t *>(hwsp+0x40+i*8);
+    const auto ev=TGLCSB::classify(raw);
+    wexRecWrite(6,0x100+i,static_cast<uint32_t>(ev.kind)|(uint32_t(ev.detail)<<8)|
+     (uint32_t(ev.semaphoreWaitMode)<<16),raw);
+   }
+ }
+ if(bar && tglHost.barSize>=0x1000000) {
+  auto rd=[&](uint32_t reg) {
+   if(reg<=tglHost.barSize-4)wexRecWrite(6,reg,*reinterpret_cast<volatile uint32_t *>(bar+reg),n);
+  };
+  rd(0x70000);rd(0x70040);                 // PIPEDSL(A), PIPE_FRMCOUNT(A)
+  rd(0x70008);                             // TRANSCONF(A)
+  rd(0x60800);rd(0x60840);                 // TRANS_PSR_CTL(A), TRANS_PSR_STATUS(A)
+  rd(0x45504);                             // DC_STATE_EN
+  rd(0x44200);                             // GEN11_DISPLAY_INT_CTL
+  rd(0x44400);rd(0x44404);rd(0x44408);rd(0x4440C); // DE pipe A ISR/IMR/IIR/IER
+  rd(0x190010);                            // GEN11_GFX_MSTR_IRQ
+  IODelay(2000);
+  rd(0x70000);rd(0x70040);
+ }
+ wexRecKick();
+}
 
 void tglCSBInitialize(void *streamer,uint32_t flags=0) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];
