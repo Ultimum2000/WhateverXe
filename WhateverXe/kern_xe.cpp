@@ -628,8 +628,11 @@ bool tglEarlyReadSerialize(void *,void *,OSSerialize *serializer) {
 // 4 gtgov, 8 fliptrace, 16 disablegfxfirmware) b=format version; RPS
 // a=requested b=answered extra=host-RPS call count; IRQ a=event mask;
 // GAP extra=IRQ silence ns; STALL a=silence ms extra=silence ns.
-// Schema 2 adds SNAP records (hang capture, see wexHangSnap).
-static constexpr uint32_t wexRecVersion=2, wexRecSlots=1024;
+// Schema 2 added SNAP records. Schema 3 moves hang snapshots out of the
+// ring into a separate store (see wexHang*); the ring keeps a SNAP marker
+// a=0xF00|cause b=snapshot id, and kind 7 SILENT a=silence ms marks a
+// silence long enough to snapshot.
+static constexpr uint32_t wexRecVersion=3, wexRecSlots=1024;
 static constexpr uint64_t wexRecGapNS=250000000; // 250 ms of IRQ silence
 static constexpr size_t wexRecTextCap=192*1024;
 struct WexRecEntry {uint64_t time;uint32_t kind,a,b;uint64_t extra;};
@@ -656,8 +659,124 @@ static const char *wexRecKindName(uint32_t kind) {
   case 4: return "GAP";
   case 5: return "STALL";
   case 6: return "SNAP";
+  case 7: return "SILENT";
  }
  return "?";
+}
+// Hang capture store (schema 3). iter1 snapshotted on the RPS STALL edge
+// with a 32-per-boot budget and wrote into the ring: boot/idle false stalls
+// spent the budget and the ring rotated the rest away, and in the
+// 2026-12-06 episode the real hangs were 8-9 s of total IRQ silence with no
+// RPS answer at all, so the STALL edge never fired. Now:
+//  - a 500 ms poll thread call watches video-IRQ silence itself and takes a
+//    CANDIDATE snapshot at 1.5 s and 5 s of silence (and on an RPS STALL);
+//    candidates go to an 8-slot ring and cost nothing when overwritten;
+//  - a GPU reset on the render streamer (processGPUReset, i.e. Apple's
+//    watchdog firing) takes a RESET snapshot before the CSB is reinitialised
+//    and PROMOTES every candidate from the preceding 20 s;
+//  - promoted and reset snapshots go to a persistent store outside the ring:
+//    the first 16 of the boot are kept, plus the latest 48;
+//  - the publisher writes the store as text to "WhateverXeHangSnaps" and its
+//    counters to "WhateverXeHangSnapsHead", so a userspace job can copy it
+//    to disk while an episode runs.
+// Snapshots only read: HWSP memory and display registers (no forcewake), no
+// MMIO writes, no power-state change; allocation happens only in wexRecArm.
+struct WexHangSnap {
+ uint64_t id, time, silence, consumed, resets;
+ uint32_t cause, head, tail, pending, valid, promoted;
+ uint64_t csb[12];
+ uint32_t regs[16];
+};
+static constexpr uint32_t wexHangCandSlots=8, wexHangFirstSlots=16, wexHangLatestSlots=48;
+static constexpr uint64_t wexHangPollNS=500000000, wexHangSilence1NS=1500000000,
+ wexHangSilence2NS=5000000000, wexHangPromoteNS=20000000000;
+static const uint32_t wexHangRegs[16] {
+ 0x70000,0x70040,              // PIPEDSL(A), PIPE_FRMCOUNT(A)
+ 0x70008,                      // TRANSCONF(A)
+ 0x60800,0x60840,              // TRANS_PSR_CTL(A), TRANS_PSR_STATUS(A)
+ 0x45504,                      // DC_STATE_EN
+ 0x44200,                      // GEN11_DISPLAY_INT_CTL
+ 0x44400,0x44404,0x44408,0x4440C, // DE pipe A ISR/IMR/IIR/IER
+ 0x190010,                     // GEN11_GFX_MSTR_IRQ
+ 0x60814,0x60818,              // TRANS_PSR_IMR(A), TRANS_PSR_IIR(A)
+ 0x70000,0x70040               // PIPEDSL(A), PIPE_FRMCOUNT(A) again, 2 ms later (poll only)
+};
+static WexHangSnap wexHangCand[wexHangCandSlots], wexHangFirst[wexHangFirstSlots],
+ wexHangLatest[wexHangLatestSlots], wexHangCopy[wexHangFirstSlots+wexHangLatestSlots];
+static uint64_t wexHangIds {}, wexHangCandTaken {}, wexHangPromotedN {}, wexHangResetN {},
+ wexHangStoredN {}, wexHangPolls {}, wexHangLastReset {}, wexHangSilenceMax {};
+static uint32_t wexHangCandNext {}, wexHangFirstN {}, wexHangLatestNext {}, wexHangDirty {};
+static uint32_t wexHangStallDue {}, wexHangStop {};
+static uint64_t wexHangSilenceFor[2] {};
+static IOSimpleLock *wexHangLock {};
+static char wexHangText[128*1024];
+static const char *wexHangCauseName(uint32_t cause) {
+ switch(cause) {
+  case 1: return "silence1.5s";
+  case 2: return "silence5s";
+  case 3: return "rpsstall";
+  case 4: return "gpureset";
+ }
+ return "?";
+}
+// Caller holds wexHangLock.
+static void wexHangStore(const WexHangSnap &snap) {
+ if(wexHangFirstN<wexHangFirstSlots)wexHangFirst[wexHangFirstN++]=snap;
+ else {wexHangLatest[wexHangLatestNext%wexHangLatestSlots]=snap;++wexHangLatestNext;}
+ ++wexHangStoredN;wexHangDirty=1;
+}
+static void wexHangPublish(IORegistryEntry *root) {
+ if(!wexHangLock)return;
+ uint32_t n=0; uint64_t head[10];
+ auto prior=IOSimpleLockLockDisableInterrupt(wexHangLock);
+ const bool dirty=wexHangDirty!=0; wexHangDirty=0;
+ if(dirty) {
+  for(uint32_t i=0;i<wexHangFirstN;++i)wexHangCopy[n++]=wexHangFirst[i];
+  const uint32_t latest=wexHangLatestNext<wexHangLatestSlots?wexHangLatestNext:wexHangLatestSlots;
+  for(uint32_t i=0;i<latest;++i)
+   wexHangCopy[n++]=wexHangLatest[(wexHangLatestNext-latest+i)%wexHangLatestSlots];
+ }
+ head[0]=wexRecVersion;head[1]=wexHangCandTaken;head[2]=wexHangPromotedN;head[3]=wexHangResetN;
+ head[4]=wexHangStoredN;head[5]=wexHangPolls;head[6]=wexHangLastReset;head[7]=wexHangSilenceMax;
+ head[8]=wexHangFirstN;head[9]=wexHangLatestNext;
+ IOSimpleLockUnlockEnableInterrupt(wexHangLock,prior);
+ root->setProperty("WhateverXeHangSnapsHead",head,sizeof(head));
+ if(!dirty)return;
+ char line[256]; size_t off=0; bool cut=false;
+ auto cat=[&](int len) {
+  if(len<=0 || cut)return;
+  const size_t l=static_cast<size_t>(len)<sizeof(line)?static_cast<size_t>(len):sizeof(line)-1;
+  if(off+l+40>=sizeof(wexHangText)) {cut=true;return;}
+  memcpy(wexHangText+off,line,l); off+=l;
+ };
+ cat(snprintf(line,sizeof(line),"WhateverXeHangSnaps schema %u\n",wexRecVersion));
+ cat(snprintf(line,sizeof(line),"candidates=%llu promoted=%llu resets=%llu stored=%llu kept=%u polls=%llu silence_max_ms=%llu\n",
+  (unsigned long long)head[1],(unsigned long long)head[2],(unsigned long long)head[3],
+  (unsigned long long)head[4],n,(unsigned long long)head[5],(unsigned long long)(head[7]/1000000)));
+ for(uint32_t k=0;k<n && !cut;++k) {
+  const auto &v=wexHangCopy[k];
+  cat(snprintf(line,sizeof(line),"SNAP id=%llu cause=%s time_ns=%llu silence_ms=%llu promoted=%u valid=%u csb_head=%u hwsp_tail=%u pending=%u consumed=%llu resets=%llu\n",
+   (unsigned long long)v.id,wexHangCauseName(v.cause),(unsigned long long)v.time,
+   (unsigned long long)(v.silence/1000000),v.promoted,v.valid,v.head,v.tail,v.pending,
+   (unsigned long long)v.consumed,(unsigned long long)v.resets));
+  for(uint32_t i=0;i<v.pending && i<12;++i) {
+   const auto ev=TGLCSB::classify(v.csb[i]);
+   cat(snprintf(line,sizeof(line)," csb %u raw=0x%016llx kind=%u detail=%u wait=%u sem=%u\n",i,
+    (unsigned long long)v.csb[i],static_cast<unsigned>(ev.kind),ev.detail,ev.waitDetail,ev.semaphoreWaitMode?1u:0u));
+  }
+  if(v.valid&2) {
+   size_t len=0;
+   for(uint32_t i=0;i<16;++i) {
+    const int w=snprintf(line+len,sizeof(line)-len,"%s %x=%08x",i?"":" regs",wexHangRegs[i],v.regs[i]);
+    if(w<=0 || len+static_cast<size_t>(w)>=sizeof(line)-1)break;
+    len+=static_cast<size_t>(w);
+   }
+   line[len++]='\n';
+   cat(static_cast<int>(len));
+  }
+ }
+ if(cut) { const char mark[]="# truncated: text cap reached\n"; memcpy(wexHangText+off,mark,sizeof(mark)-1); off+=sizeof(mark)-1; }
+ root->setProperty("WhateverXeHangSnaps",wexHangText,static_cast<unsigned>(off));
 }
 static void wexRecPublish() {
  if(__atomic_exchange_n(&wexRecPublishing,1U,__ATOMIC_RELAXED))return;
@@ -692,6 +811,7 @@ static void wexRecPublish() {
   publishes,__atomic_load_n(&wexRecLastIRQ,__ATOMIC_RELAXED),
   __atomic_load_n(&wexRecStallOn,__ATOMIC_RELAXED),flags};
  root->setProperty("WhateverXeFlightRecorderHead",q,sizeof(q));
+ wexHangPublish(root);
  __atomic_store_n(&wexRecPublishing,0U,__ATOMIC_RELAXED);
 }
 // The publisher formats ~192 KB and replaces a registry property, which
@@ -701,13 +821,17 @@ static void wexRecPublish() {
 // never publish inline: they mark the ring due and kick this thread call.
 static thread_call_t wexRecCall {};
 static void wexRecPublishCall(thread_call_param_t,thread_call_param_t) { wexRecPublish(); }
-// Hang capture (schema 2): on each STALL onset, a separate thread call takes
-// a read-only snapshot of the render CSB (HWSP memory, no MMIO) and a few
-// display registers, so a scanline-wait park leaves its cause behind. It
-// never writes MMIO, takes forcewake, or changes power state. Defined after
-// the CSB12 engine table; bounded per boot.
+// Hang poll (schema 3): self-rearming every 500 ms while the recorder is on,
+// and entered at once on an RPS STALL. Body defined after the CSB12 engine
+// table (wexHangPollCall).
 static thread_call_t wexHangCall {};
-static void wexHangSnapCall(thread_call_param_t,thread_call_param_t);
+static void wexHangPollCall(thread_call_param_t,thread_call_param_t);
+static void wexHangArmPoll() {
+ if(!wexHangCall || __atomic_load_n(&wexHangStop,__ATOMIC_RELAXED))return;
+ uint64_t deadline {};
+ clock_interval_to_deadline(static_cast<uint32_t>(wexHangPollNS/1000000),kMillisecondScale,&deadline);
+ thread_call_enter_delayed(wexHangCall,deadline);
+}
 static void wexRecKick() {
  __atomic_store_n(&wexRecPublishDue,1U,__ATOMIC_RELAXED);
  if(wexRecCall)thread_call_enter(wexRecCall); // interrupt-safe; ONCE coalesces
@@ -721,8 +845,10 @@ static void wexRecArm() {
  if(wexRecCall)return;
  wexRecCall=thread_call_allocate_with_options(wexRecPublishCall,nullptr,
   THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
- wexHangCall=thread_call_allocate_with_options(wexHangSnapCall,nullptr,
+ wexHangLock=IOSimpleLockAlloc();
+ if(wexHangLock)wexHangCall=thread_call_allocate_with_options(wexHangPollCall,nullptr,
   THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+ wexHangArmPoll();
 }
 static void wexRecResolve() {
  if(__atomic_load_n(&wexRecState,__ATOMIC_RELAXED)>=0)return;
@@ -750,7 +876,9 @@ static void wexRecRPS(uint32_t requested,uint32_t answered,uint64_t calls) {
    !__atomic_exchange_n(&wexRecStallOn,1U,__ATOMIC_RELAXED)) {
    __atomic_fetch_add(&wexRecStalls,1ULL,__ATOMIC_RELAXED);
    wexRecWrite(5,static_cast<uint32_t>((now-last)/1000000),0,now-last);
-   if(wexHangCall)thread_call_enter(wexHangCall); // interrupt-safe; snapshot runs in thread context
+   // interrupt-safe; the poll call takes the candidate snapshot in thread context
+   __atomic_store_n(&wexHangStallDue,1U,__ATOMIC_RELAXED);
+   if(wexHangCall)thread_call_enter(wexHangCall);
    wexRecKick();
   }
  }
@@ -4145,7 +4273,10 @@ void XE::deinit() {
  // Best-effort final flight-recorder flush: the registry copy is the only
  // one that can outlive the session, so publish once more when enabled.
  if(wexHangCall) {
+  // The poll re-arms itself: stop it first, then wait out a running pass.
+  __atomic_store_n(&wexHangStop,1U,__ATOMIC_RELAXED);
   thread_call_cancel_wait(wexHangCall);
+  thread_call_cancel(wexHangCall);
   thread_call_free(wexHangCall);
   wexHangCall=nullptr;
  }
@@ -16275,22 +16406,11 @@ struct TGLCSBIO {
  }
 };
 
-// Hang capture body (thread context only; armed from wexRecArm, entered on
-// STALL onset). SNAP records: a = tag, b = value, extra = snapshot number.
-//   tag 0x01 render CSB software head, 0x02 HWSP tail, 0x03 engine consumed,
-//   0x1nn pending (undrained) CSB entry in slot nn: b = kind | detail<<8 |
-//         semaphoreMode<<16, extra = raw entry (the snapshot number is the
-//         preceding 0x01 record's extra),
-//   other tags = display register offset, b = its value; PIPEDSL and
-//   PIPE_FRMCOUNT are read twice 2 ms apart to show whether pipe A runs.
+// Hang capture bodies (schema 3; see the store comment near wexRecPublish).
 // Reads only: HWSP is ordinary memory; display registers need no forcewake.
-// No MMIO writes, no allocation, no registry work (the publisher thread call
-// carries the records out), no power-state change. At most 32 per boot.
-static uint32_t wexHangSnaps {};
-static void wexHangSnapCall(thread_call_param_t,thread_call_param_t) {
- if(!wexRecOn())return;
- const uint32_t n=__atomic_fetch_add(&wexHangSnaps,1U,__ATOMIC_RELAXED)+1;
- if(n>32)return;
+static void wexHangCapture(WexHangSnap &v,uint32_t cause,uint64_t silence,bool settle) {
+ v=WexHangSnap {};v.cause=cause;v.time=wexRecNow();v.silence=silence;
+ v.id=__atomic_add_fetch(&wexHangIds,1ULL,__ATOMIC_RELAXED);
  const auto &e=tglCSBEngines[0];
  auto streamer=static_cast<uint8_t *>(e.streamer);
  volatile uint8_t *hwsp=nullptr, *bar=nullptr;
@@ -16299,34 +16419,70 @@ static void wexHangSnapCall(thread_call_param_t,thread_call_param_t) {
   auto owner=*reinterpret_cast<uint8_t **>(streamer+0x10);
   if(owner)bar=*reinterpret_cast<volatile uint8_t **>(owner+0x1240);
  }
+ v.consumed=e.consumed;v.resets=e.resets;
  if(hwsp && !(reinterpret_cast<uintptr_t>(hwsp)&63)) {
-  const uint32_t head=e.state.head, tail=*reinterpret_cast<volatile uint32_t *>(hwsp+0xBC);
-  wexRecWrite(6,0x01,head,n);
-  wexRecWrite(6,0x02,tail,n);
-  wexRecWrite(6,0x03,static_cast<uint32_t>(e.consumed),n);
-  if(head<TGLCSB::Capacity && tail<TGLCSB::Capacity)
-   for(uint32_t i=head;i!=tail;) {
+  v.head=e.state.head;v.tail=*reinterpret_cast<volatile uint32_t *>(hwsp+0xBC);v.valid|=1;
+  if(v.head<TGLCSB::Capacity && v.tail<TGLCSB::Capacity)
+   for(uint32_t i=v.head;i!=v.tail && v.pending<12;) {
     i=i+1==TGLCSB::Capacity ? 0 : i+1;
-    const uint64_t raw=*reinterpret_cast<volatile uint64_t *>(hwsp+0x40+i*8);
-    const auto ev=TGLCSB::classify(raw);
-    wexRecWrite(6,0x100+i,static_cast<uint32_t>(ev.kind)|(uint32_t(ev.detail)<<8)|
-     (uint32_t(ev.semaphoreWaitMode)<<16),raw);
+    v.csb[v.pending++]=*reinterpret_cast<volatile uint64_t *>(hwsp+0x40+i*8);
    }
  }
  if(bar && tglHost.barSize>=0x1000000) {
-  auto rd=[&](uint32_t reg) {
-   if(reg<=tglHost.barSize-4)wexRecWrite(6,reg,*reinterpret_cast<volatile uint32_t *>(bar+reg),n);
-  };
-  rd(0x70000);rd(0x70040);                 // PIPEDSL(A), PIPE_FRMCOUNT(A)
-  rd(0x70008);                             // TRANSCONF(A)
-  rd(0x60800);rd(0x60840);                 // TRANS_PSR_CTL(A), TRANS_PSR_STATUS(A)
-  rd(0x45504);                             // DC_STATE_EN
-  rd(0x44200);                             // GEN11_DISPLAY_INT_CTL
-  rd(0x44400);rd(0x44404);rd(0x44408);rd(0x4440C); // DE pipe A ISR/IMR/IIR/IER
-  rd(0x190010);                            // GEN11_GFX_MSTR_IRQ
-  IODelay(2000);
-  rd(0x70000);rd(0x70040);
+  for(uint32_t i=0;i<16;++i) {
+   if(i==14) { if(!settle)break; IODelay(2000); } // regs 14,15 re-read pipe A counters
+   if(wexHangRegs[i]<=tglHost.barSize-4)v.regs[i]=*reinterpret_cast<volatile uint32_t *>(bar+wexHangRegs[i]);
+  }
+  v.valid|=2;
  }
+}
+static void wexHangCandidate(uint32_t cause,uint64_t silence) {
+ WexHangSnap v;wexHangCapture(v,cause,silence,true);
+ auto prior=IOSimpleLockLockDisableInterrupt(wexHangLock);
+ wexHangCand[wexHangCandNext%wexHangCandSlots]=v;++wexHangCandNext;++wexHangCandTaken;
+ IOSimpleLockUnlockEnableInterrupt(wexHangLock,prior);
+ wexRecWrite(6,0xF00|cause,static_cast<uint32_t>(v.id),silence);
+}
+static void wexHangPollCall(thread_call_param_t,thread_call_param_t) {
+ if(wexRecOn() && wexHangLock) {
+  __atomic_fetch_add(&wexHangPolls,1ULL,__ATOMIC_RELAXED);
+  const uint64_t last=__atomic_load_n(&wexRecLastIRQ,__ATOMIC_RELAXED), now=wexRecNow();
+  const uint64_t silence=last && now>last ? now-last : 0;
+  if(silence>__atomic_load_n(&wexHangSilenceMax,__ATOMIC_RELAXED))
+   __atomic_store_n(&wexHangSilenceMax,silence,__ATOMIC_RELAXED);
+  bool took=false;
+  if(__atomic_exchange_n(&wexHangStallDue,0U,__ATOMIC_RELAXED)) {wexHangCandidate(3,silence);took=true;}
+  if(silence>=wexHangSilence1NS && wexHangSilenceFor[0]!=last) {
+   wexHangSilenceFor[0]=last;wexRecWrite(7,static_cast<uint32_t>(silence/1000000),0,silence);
+   wexHangCandidate(1,silence);took=true;
+  }
+  if(silence>=wexHangSilence2NS && wexHangSilenceFor[1]!=last) {
+   wexHangSilenceFor[1]=last;wexHangCandidate(2,silence);took=true;
+  }
+  if(took)wexRecKick();
+ }
+ wexHangArmPoll();
+}
+// Render-streamer GPU reset (Apple's watchdog): snapshot BEFORE the CSB is
+// reinitialised, then promote the candidates that led up to it. Runs in the
+// caller's context, so no delay here (settle=false).
+static void wexHangOnReset(void *streamer) {
+ if(!wexRecOn() || !wexHangLock || streamer!=tglCSBEngines[0].streamer)return;
+ WexHangSnap v;
+ const uint64_t last=__atomic_load_n(&wexRecLastIRQ,__ATOMIC_RELAXED), now=wexRecNow();
+ wexHangCapture(v,4,last && now>last ? now-last : 0,false);
+ uint32_t promoted=0;
+ auto prior=IOSimpleLockLockDisableInterrupt(wexHangLock);
+ const uint32_t count=wexHangCandNext<wexHangCandSlots?wexHangCandNext:wexHangCandSlots;
+ for(uint32_t k=0;k<count;++k) {
+  auto &c=wexHangCand[(wexHangCandNext-count+k)%wexHangCandSlots];
+  if(c.id && !c.promoted && c.time<=now && now-c.time<=wexHangPromoteNS) {
+   c.promoted=1;wexHangStore(c);++promoted;
+  }
+ }
+ wexHangStore(v);wexHangPromotedN+=promoted;++wexHangResetN;wexHangLastReset=now;
+ IOSimpleLockUnlockEnableInterrupt(wexHangLock,prior);
+ wexRecWrite(6,0xF04,static_cast<uint32_t>(v.id),promoted);
  wexRecKick();
 }
 
@@ -16462,6 +16618,7 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
 }
 void XE::wrapTGLCSBWake(void *streamer) { tglCSBInitialize(streamer); }
 void XE::wrapTGLCSBReset(void *streamer) {
+ wexHangOnReset(streamer); // -wex-recorder only; read-only snapshot before reinit
  tglCSBInitialize(streamer);
  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
 }
