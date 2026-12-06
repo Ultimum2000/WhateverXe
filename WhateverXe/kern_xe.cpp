@@ -634,8 +634,11 @@ bool tglEarlyReadSerialize(void *,void *,OSSerialize *serializer) {
 // a=0xF00|cause b=snapshot id, and kind 7 SILENT a=silence ms marks a
 // silence long enough to snapshot. Schema 4 adds stamp-timeout snapshots
 // (IGAccelEventMachine::eventTimeout: a skipped or real restart) and
-// publishes the candidate ring too.
-static constexpr uint32_t wexRecVersion=4, wexRecSlots=1024;
+// publishes the candidate ring too. Schema 5 (iter4) widens each snapshot to
+// 24 display registers: the 13:13 capture showed pipe A scanning out with PSR1
+// off while the render context stayed parked on WAIT_ON_SCANLINE, so the
+// display-event routing to the render engine and PSR2 are recorded next.
+static constexpr uint32_t wexRecVersion=5, wexRecSlots=1024;
 static constexpr uint64_t wexRecGapNS=250000000; // 250 ms of IRQ silence
 static constexpr size_t wexRecTextCap=192*1024;
 struct WexRecEntry {uint64_t time;uint32_t kind,a,b;uint64_t extra;};
@@ -697,7 +700,7 @@ struct WexHangSnap {
  uint64_t id, time, silence, consumed, resets;
  uint32_t cause, head, tail, pending, valid, promoted;
  uint64_t csb[12];
- uint32_t regs[16];
+ uint32_t regs[24];
  // valid&4: stamp = {index, engine, returned, submitted, flags}; flags bit0
  // display stamp range, bit1 engine had an active context, bit2 native
  // returned a channel (real restart), bit3 -wex-tgl-stampfix completed it.
@@ -706,7 +709,8 @@ struct WexHangSnap {
 static constexpr uint32_t wexHangCandSlots=8, wexHangFirstSlots=16, wexHangLatestSlots=48;
 static constexpr uint64_t wexHangPollNS=500000000, wexHangSilence1NS=1500000000,
  wexHangSilence2NS=5000000000, wexHangPromoteNS=20000000000;
-static const uint32_t wexHangRegs[16] {
+static constexpr uint32_t wexHangRegCount=24, wexHangSettleAt=22;
+static const uint32_t wexHangRegs[wexHangRegCount] {
  0x70000,0x70040,              // PIPEDSL(A), PIPE_FRMCOUNT(A)
  0x70008,                      // TRANSCONF(A)
  0x60800,0x60840,              // TRANS_PSR_CTL(A), TRANS_PSR_STATUS(A)
@@ -715,8 +719,15 @@ static const uint32_t wexHangRegs[16] {
  0x44400,0x44404,0x44408,0x4440C, // DE pipe A ISR/IMR/IIR/IER
  0x190010,                     // GEN11_GFX_MSTR_IRQ
  0x60814,0x60818,              // TRANS_PSR_IMR(A), TRANS_PSR_IIR(A)
+ // Schema 5 additions (offsets from i915/PRM naming; tentative where noted):
+ 0x44050,                      // DERRMR: display events routed to the render CS (tentative on gen12)
+ 0x60900,0x60940,              // PSR2_CTL(A), PSR2_STATUS(A)
+ 0x70004,                      // pipe A scanline compare/window (tentative)
+ 0x6000C,0x60014,              // TRANS_VTOTAL(A), TRANS_VSYNC(A): where the scanline target can land
+ 0x44460,0x44468,              // DE misc ISR / IIR (PSR and display-wide events)
  0x70000,0x70040               // PIPEDSL(A), PIPE_FRMCOUNT(A) again, 2 ms later (poll only)
 };
+static_assert(sizeof(wexHangRegs)/sizeof(wexHangRegs[0])==wexHangRegCount,"hang register list");
 static WexHangSnap wexHangCand[wexHangCandSlots], wexHangFirst[wexHangFirstSlots],
  wexHangLatest[wexHangLatestSlots], wexHangCopy[wexHangFirstSlots+wexHangLatestSlots];
 static uint64_t wexHangIds {}, wexHangCandTaken {}, wexHangPromotedN {}, wexHangResetN {},
@@ -765,7 +776,7 @@ static void wexHangPublish(IORegistryEntry *root) {
  IOSimpleLockUnlockEnableInterrupt(wexHangLock,prior);
  root->setProperty("WhateverXeHangSnapsHead",head,sizeof(head));
  if(!dirty)return;
- char line[256]; size_t off=0; bool cut=false;
+ char line[512]; size_t off=0; bool cut=false;
  auto cat=[&](int len) {
   if(len<=0 || cut)return;
   const size_t l=static_cast<size_t>(len)<sizeof(line)?static_cast<size_t>(len):sizeof(line)-1;
@@ -795,7 +806,7 @@ static void wexHangPublish(IORegistryEntry *root) {
   }
   if(v.valid&2) {
    size_t len=0;
-   for(uint32_t i=0;i<16;++i) {
+   for(uint32_t i=0;i<wexHangRegCount;++i) {
     const int w=snprintf(line+len,sizeof(line)-len,"%s %x=%08x",i?"":" regs",wexHangRegs[i],v.regs[i]);
     if(w<=0 || len+static_cast<size_t>(w)>=sizeof(line)-1)break;
     len+=static_cast<size_t>(w);
@@ -16468,8 +16479,8 @@ static void wexHangCapture(WexHangSnap &v,uint32_t cause,uint64_t silence,bool s
    }
  }
  if(bar && tglHost.barSize>=0x1000000) {
-  for(uint32_t i=0;i<16;++i) {
-   if(i==14) { if(!settle)break; IODelay(2000); } // regs 14,15 re-read pipe A counters
+  for(uint32_t i=0;i<wexHangRegCount;++i) {
+   if(i==wexHangSettleAt) { if(!settle)break; IODelay(2000); } // last two re-read pipe A counters
    if(wexHangRegs[i]<=tglHost.barSize-4)v.regs[i]=*reinterpret_cast<volatile uint32_t *>(bar+wexHangRegs[i]);
   }
   v.valid|=2;
