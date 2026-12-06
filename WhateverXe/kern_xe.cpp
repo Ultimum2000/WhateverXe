@@ -101,6 +101,7 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_start_order.hpp"
 #include "kern_donor.hpp"
 #include "kern_tgl_csb.hpp"
+#include "kern_tgl_stampfix.hpp"
 #include "kern_tgl_context_cache.hpp"
 #include "kern_tgl_gsync.hpp"
 #include "kern_tgl_rpcs.hpp"
@@ -631,8 +632,10 @@ bool tglEarlyReadSerialize(void *,void *,OSSerialize *serializer) {
 // Schema 2 added SNAP records. Schema 3 moves hang snapshots out of the
 // ring into a separate store (see wexHang*); the ring keeps a SNAP marker
 // a=0xF00|cause b=snapshot id, and kind 7 SILENT a=silence ms marks a
-// silence long enough to snapshot.
-static constexpr uint32_t wexRecVersion=3, wexRecSlots=1024;
+// silence long enough to snapshot. Schema 4 adds stamp-timeout snapshots
+// (IGAccelEventMachine::eventTimeout: a skipped or real restart) and
+// publishes the candidate ring too.
+static constexpr uint32_t wexRecVersion=4, wexRecSlots=1024;
 static constexpr uint64_t wexRecGapNS=250000000; // 250 ms of IRQ silence
 static constexpr size_t wexRecTextCap=192*1024;
 struct WexRecEntry {uint64_t time;uint32_t kind,a,b;uint64_t extra;};
@@ -681,11 +684,24 @@ static const char *wexRecKindName(uint32_t kind) {
 //    to disk while an episode runs.
 // Snapshots only read: HWSP memory and display registers (no forcewake), no
 // MMIO writes, no power-state change; allocation happens only in wexRecArm.
+// Schema 4 (iter3): the 2026-12-06 11:33 freeze was a different hang type.
+// Apple's channel-level restart (restart_channel) does not pass through the
+// render streamer's processGPUReset, and the two stuck channels were never
+// restarted at all (14x GPURestartSkipped), so nothing was promoted. Every
+// IGAccelEventMachine::eventTimeout result is now a "real hang" signal as
+// well: a NULL return (skipped) or a channel (real restart) snapshots with
+// the stamp's index, engine, returned/submitted values and flags, and
+// promotes the candidates before it. Candidates are published too, so a
+// long silence reaches disk even if no reset ever comes.
 struct WexHangSnap {
  uint64_t id, time, silence, consumed, resets;
  uint32_t cause, head, tail, pending, valid, promoted;
  uint64_t csb[12];
  uint32_t regs[16];
+ // valid&4: stamp = {index, engine, returned, submitted, flags}; flags bit0
+ // display stamp range, bit1 engine had an active context, bit2 native
+ // returned a channel (real restart), bit3 -wex-tgl-stampfix completed it.
+ uint32_t stamp[5];
 };
 static constexpr uint32_t wexHangCandSlots=8, wexHangFirstSlots=16, wexHangLatestSlots=48;
 static constexpr uint64_t wexHangPollNS=500000000, wexHangSilence1NS=1500000000,
@@ -704,7 +720,9 @@ static const uint32_t wexHangRegs[16] {
 static WexHangSnap wexHangCand[wexHangCandSlots], wexHangFirst[wexHangFirstSlots],
  wexHangLatest[wexHangLatestSlots], wexHangCopy[wexHangFirstSlots+wexHangLatestSlots];
 static uint64_t wexHangIds {}, wexHangCandTaken {}, wexHangPromotedN {}, wexHangResetN {},
- wexHangStoredN {}, wexHangPolls {}, wexHangLastReset {}, wexHangSilenceMax {};
+ wexHangStoredN {}, wexHangPolls {}, wexHangLastReset {}, wexHangSilenceMax {},
+ wexHangLongSilences {}, wexHangStampEvents {};
+static WexHangSnap wexHangCandCopy[wexHangCandSlots];
 static uint32_t wexHangCandNext {}, wexHangFirstN {}, wexHangLatestNext {}, wexHangDirty {};
 static uint32_t wexHangStallDue {}, wexHangStop {};
 static uint64_t wexHangSilenceFor[2] {};
@@ -716,6 +734,8 @@ static const char *wexHangCauseName(uint32_t cause) {
   case 2: return "silence5s";
   case 3: return "rpsstall";
   case 4: return "gpureset";
+  case 5: return "restartskipped";
+  case 6: return "channelrestart";
  }
  return "?";
 }
@@ -727,7 +747,7 @@ static void wexHangStore(const WexHangSnap &snap) {
 }
 static void wexHangPublish(IORegistryEntry *root) {
  if(!wexHangLock)return;
- uint32_t n=0; uint64_t head[10];
+ uint32_t n=0, nc=0; uint64_t head[12];
  auto prior=IOSimpleLockLockDisableInterrupt(wexHangLock);
  const bool dirty=wexHangDirty!=0; wexHangDirty=0;
  if(dirty) {
@@ -735,10 +755,13 @@ static void wexHangPublish(IORegistryEntry *root) {
   const uint32_t latest=wexHangLatestNext<wexHangLatestSlots?wexHangLatestNext:wexHangLatestSlots;
   for(uint32_t i=0;i<latest;++i)
    wexHangCopy[n++]=wexHangLatest[(wexHangLatestNext-latest+i)%wexHangLatestSlots];
+  const uint32_t cands=wexHangCandNext<wexHangCandSlots?wexHangCandNext:wexHangCandSlots;
+  for(uint32_t i=0;i<cands;++i)
+   wexHangCandCopy[nc++]=wexHangCand[(wexHangCandNext-cands+i)%wexHangCandSlots];
  }
  head[0]=wexRecVersion;head[1]=wexHangCandTaken;head[2]=wexHangPromotedN;head[3]=wexHangResetN;
  head[4]=wexHangStoredN;head[5]=wexHangPolls;head[6]=wexHangLastReset;head[7]=wexHangSilenceMax;
- head[8]=wexHangFirstN;head[9]=wexHangLatestNext;
+ head[8]=wexHangFirstN;head[9]=wexHangLatestNext;head[10]=wexHangLongSilences;head[11]=wexHangStampEvents;
  IOSimpleLockUnlockEnableInterrupt(wexHangLock,prior);
  root->setProperty("WhateverXeHangSnapsHead",head,sizeof(head));
  if(!dirty)return;
@@ -750,15 +773,21 @@ static void wexHangPublish(IORegistryEntry *root) {
   memcpy(wexHangText+off,line,l); off+=l;
  };
  cat(snprintf(line,sizeof(line),"WhateverXeHangSnaps schema %u\n",wexRecVersion));
- cat(snprintf(line,sizeof(line),"candidates=%llu promoted=%llu resets=%llu stored=%llu kept=%u polls=%llu silence_max_ms=%llu\n",
+ cat(snprintf(line,sizeof(line),"candidates=%llu promoted=%llu resets=%llu stored=%llu kept=%u polls=%llu silence_max_ms=%llu long_silences=%llu stamp_events=%llu\n",
   (unsigned long long)head[1],(unsigned long long)head[2],(unsigned long long)head[3],
-  (unsigned long long)head[4],n,(unsigned long long)head[5],(unsigned long long)(head[7]/1000000)));
- for(uint32_t k=0;k<n && !cut;++k) {
-  const auto &v=wexHangCopy[k];
-  cat(snprintf(line,sizeof(line),"SNAP id=%llu cause=%s time_ns=%llu silence_ms=%llu promoted=%u valid=%u csb_head=%u hwsp_tail=%u pending=%u consumed=%llu resets=%llu\n",
-   (unsigned long long)v.id,wexHangCauseName(v.cause),(unsigned long long)v.time,
+  (unsigned long long)head[4],n,(unsigned long long)head[5],(unsigned long long)(head[7]/1000000),
+  (unsigned long long)head[10],(unsigned long long)head[11]));
+ for(uint32_t k=0;k<n+nc && !cut;++k) {
+  const bool cand=k>=n;
+  const auto &v=cand?wexHangCandCopy[k-n]:wexHangCopy[k];
+  if(k==n)cat(snprintf(line,sizeof(line),"# candidate ring (not promoted unless a hang signal followed)\n"));
+  cat(snprintf(line,sizeof(line),"%s id=%llu cause=%s time_ns=%llu silence_ms=%llu promoted=%u valid=%u csb_head=%u hwsp_tail=%u pending=%u consumed=%llu resets=%llu\n",
+   cand?"CAND":"SNAP",(unsigned long long)v.id,wexHangCauseName(v.cause),(unsigned long long)v.time,
    (unsigned long long)(v.silence/1000000),v.promoted,v.valid,v.head,v.tail,v.pending,
    (unsigned long long)v.consumed,(unsigned long long)v.resets));
+  if(v.valid&4)cat(snprintf(line,sizeof(line)," stamp idx=%u engine=%u returned=0x%x submitted=0x%x behind=%d display=%u active=%u restart=%u fixed=%u\n",
+   v.stamp[0],v.stamp[1],v.stamp[2],v.stamp[3],static_cast<int32_t>(v.stamp[3]-v.stamp[2]),
+   v.stamp[4]&1,(v.stamp[4]>>1)&1,(v.stamp[4]>>2)&1,(v.stamp[4]>>3)&1));
   for(uint32_t i=0;i<v.pending && i<12;++i) {
    const auto ev=TGLCSB::classify(v.csb[i]);
    cat(snprintf(line,sizeof(line)," csb %u raw=0x%016llx kind=%u detail=%u wait=%u sem=%u\n",i,
@@ -12300,6 +12329,7 @@ static void xelpVideoIRQ(void *bridge,uint64_t *events) {
 }
 }
 
+namespace { bool tglInstallStampFix(KernelPatcher &,size_t,mach_vm_address_t,size_t,bool,bool); } // -wex-tgl-stampfix (defined in the CSB12 section)
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
  // -wex-noccs (opt-in, #163): keep compute off the Compute Command Streamer.
@@ -13351,6 +13381,15 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
+			// -wex-tgl-stampfix (and the -wex-recorder stamp watch): Tiger Lake
+			// host scheduler only, same gate #109 used.
+			{
+				const bool stamps=checkKernelArgument("-wex-tgl-stampfix"),watch=checkKernelArgument("-wex-recorder");
+				if((stamps || watch) && !(recoveryRequested && recoveryOK && hostOK && !adlnDetected &&
+				    tglInstallStampFix(patcher,index,address,size,stamps,watch))) {
+					if(stamps)IORegistryEntry::getRegistryRoot()->setProperty("TGLStampFixReady",false);
+				}
+			}
 			// These resource checks also precede probe/start. Include them in
 			// admission reporting so an installed patch set cannot hide an
 			// accelerator rejected before either native lifecycle callback.
@@ -16440,6 +16479,8 @@ static void wexHangCandidate(uint32_t cause,uint64_t silence) {
  WexHangSnap v;wexHangCapture(v,cause,silence,true);
  auto prior=IOSimpleLockLockDisableInterrupt(wexHangLock);
  wexHangCand[wexHangCandNext%wexHangCandSlots]=v;++wexHangCandNext;++wexHangCandTaken;
+ if(cause==2)++wexHangLongSilences; // the dump agent copies on this too
+ wexHangDirty=1;
  IOSimpleLockUnlockEnableInterrupt(wexHangLock,prior);
  wexRecWrite(6,0xF00|cause,static_cast<uint32_t>(v.id),silence);
 }
@@ -16463,14 +16504,14 @@ static void wexHangPollCall(thread_call_param_t,thread_call_param_t) {
  }
  wexHangArmPoll();
 }
-// Render-streamer GPU reset (Apple's watchdog): snapshot BEFORE the CSB is
-// reinitialised, then promote the candidates that led up to it. Runs in the
-// caller's context, so no delay here (settle=false).
-static void wexHangOnReset(void *streamer) {
- if(!wexRecOn() || !wexHangLock || streamer!=tglCSBEngines[0].streamer)return;
+// A real hang signal: snapshot now (no delay; caller's context) and promote
+// the candidates from the preceding 20 s. stamp, when given, is the
+// eventTimeout stamp record (see WexHangSnap::stamp).
+static void wexHangSignal(uint32_t cause,const uint32_t *stamp) {
  WexHangSnap v;
  const uint64_t last=__atomic_load_n(&wexRecLastIRQ,__ATOMIC_RELAXED), now=wexRecNow();
- wexHangCapture(v,4,last && now>last ? now-last : 0,false);
+ wexHangCapture(v,cause,last && now>last ? now-last : 0,false);
+ if(stamp) {for(unsigned i=0;i<5;++i)v.stamp[i]=stamp[i];v.valid|=4;}
  uint32_t promoted=0;
  auto prior=IOSimpleLockLockDisableInterrupt(wexHangLock);
  const uint32_t count=wexHangCandNext<wexHangCandSlots?wexHangCandNext:wexHangCandSlots;
@@ -16480,11 +16521,125 @@ static void wexHangOnReset(void *streamer) {
    c.promoted=1;wexHangStore(c);++promoted;
   }
  }
- wexHangStore(v);wexHangPromotedN+=promoted;++wexHangResetN;wexHangLastReset=now;
+ wexHangStore(v);wexHangPromotedN+=promoted;wexHangLastReset=now;
+ if(cause==4)++wexHangResetN; else ++wexHangStampEvents;
  IOSimpleLockUnlockEnableInterrupt(wexHangLock,prior);
- wexRecWrite(6,0xF04,static_cast<uint32_t>(v.id),promoted);
+ wexRecWrite(6,0xF00|cause,static_cast<uint32_t>(v.id),promoted);
  wexRecKick();
 }
+// Render-streamer GPU reset (Apple's watchdog): snapshot BEFORE the CSB is
+// reinitialised, then promote the candidates that led up to it.
+static void wexHangOnReset(void *streamer) {
+ if(!wexRecOn() || !wexHangLock || streamer!=tglCSBEngines[0].streamer)return;
+ wexHangSignal(4,nullptr);
+}
+
+// IGAccelEventMachine::eventTimeout route (AppleIntelTGLGraphics 16.0.x,
+// 0x15F22). Installed for -wex-tgl-stampfix and/or -wex-recorder; both act
+// only after native has decided, and a returned channel is passed through
+// untouched. Layout (b00t0x/WhateverXe#109, verified bytes at install):
+// machine+0x10 owner; owner+0x11A0/0x11A4 display stamp range; owner+0x150
+// task (IGAccelTask::getStamps: returned=[0], submitted=[2] per 16 dwords);
+// owner+0x1250 scheduler (vtable+0x198 getActiveContexts); owner+0x1190
+// feature bits (0x20: native reason 2, 0x18000: SCI stamp LUT).
+struct TGLStampFixState {
+ bool stamps {}, watch {};
+ uintptr_t activeContexts {}, getStamps {}, signal {};
+ const uint8_t *lut {}, *lutSCI {};
+ TGLStampFix::StampState state {};
+ uint32_t counts[TGLStampFix::Slots] {};
+ uint64_t lastWatch[TGLStampFix::Stamps] {};
+ uint32_t lastWatchValue[TGLStampFix::Stamps] {};
+} tglStampFix;
+mach_vm_address_t tglStampFixOrgTimeout {};
+static void tglStampFixCount(unsigned i) {__atomic_fetch_add(&tglStampFix.counts[i],1U,__ATOMIC_RELAXED);}
+void *tglStampFixEventTimeout(void *machine,int index) {
+ void *channel=FunctionCast(tglStampFixEventTimeout,tglStampFixOrgTimeout)(machine,index);
+ auto &g=tglStampFix;
+ if(!machine || index<0 || index>=int(TGLStampFix::Stamps))return channel;
+ tglStampFixCount(TGLStampFix::Timeouts);
+ tglStampFixCount(channel?TGLStampFix::Restarts:TGLStampFix::Skipped);
+ if(channel)TGLStampFix::forget(g.state,unsigned(index));
+ auto owner=*reinterpret_cast<uint8_t **>(static_cast<uint8_t *>(machine)+0x10);
+ if(!owner || owner!=tglHost.owner)return channel;
+ const int first=*reinterpret_cast<int *>(owner+0x11A0),last=*reinterpret_cast<int *>(owner+0x11A4);
+ const bool display=first<=index && index<=last;
+ auto task=*reinterpret_cast<void **>(owner+0x150);
+ auto stamps=task?reinterpret_cast<volatile uint32_t *(*)(void *)>(g.getStamps)(task):nullptr;
+ auto scheduler=*reinterpret_cast<uint8_t **>(owner+0x1250);
+ auto vtable=scheduler?*reinterpret_cast<uintptr_t **>(scheduler):nullptr;
+ if(!stamps || !vtable || vtable[0x198/8]!=g.activeContexts) {if(!channel)tglStampFixCount(TGLStampFix::Declined);return channel;}
+ volatile uint32_t *stamp=stamps+unsigned(index)*TGLStampFix::StampStride;
+ const uint32_t returned=stamp[0],submitted=stamp[2];
+ uint64_t features;memcpy(&features,owner+0x1190,sizeof(features));
+ const uint8_t engine=((features&0x18000)?g.lutSCI:g.lut)[index]; // native eventTimeout selection
+ void *a=nullptr,*b=nullptr;uint64_t ticks=0;
+ reinterpret_cast<void (*)(void *,uint32_t,void **,uint64_t *,void **)>(g.activeContexts)(scheduler,engine,&a,&ticks,&b);
+ const bool active=a || b;
+ bool fixed=false;
+ if(!channel && g.stamps) {
+  if(display)tglStampFixCount(TGLStampFix::DisplayHits);
+  // Native reason 2 (features & 0x20 at 0x15F55): not an orphan, leave it.
+  if(!(features&0x20) && TGLStampFix::complete(g.state,unsigned(index),returned,submitted,display,active)) {
+   stamp[0]=submitted; // the value the GPU would have written
+   const uint64_t bits=1ULL<<index;
+   reinterpret_cast<void (*)(void *,const uint64_t *)>(g.signal)(owner,&bits);
+   tglStampFixCount(TGLStampFix::Fixes);fixed=true;
+   __atomic_store_n(&g.counts[TGLStampFix::Last],(uint32_t(index)<<24)|(uint32_t(engine)<<16)|((submitted-returned)&0xFFFF),__ATOMIC_RELAXED);
+  } else tglStampFixCount(TGLStampFix::Declined);
+ }
+ // -wex-recorder capture: one snapshot per stamp value, or per 5 s while it
+ // stays stuck, so a 14x skip loop cannot flood the store.
+ if(g.watch && wexRecOn() && wexHangLock) {
+  const uint64_t now=wexRecNow();
+  if(fixed || g.lastWatchValue[index]!=submitted || now-g.lastWatch[index]>=5000000000ULL) {
+   g.lastWatchValue[index]=submitted;g.lastWatch[index]=now;
+   const uint32_t rec[5] {uint32_t(index),engine,returned,submitted,
+    (display?1U:0U)|(active?2U:0U)|(channel?4U:0U)|(fixed?8U:0U)};
+   wexHangSignal(channel?6:5,rec);
+  }
+ }
+ return channel;
+}
+bool tglStampFixSerialize(void *,void *,OSSerialize *serializer) {
+ uint32_t out[1+TGLStampFix::Slots] {TGLStampFix::Revision};
+ for(unsigned i=0;i<TGLStampFix::Slots;++i)out[1+i]=__atomic_load_n(&tglStampFix.counts[i],__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(out,sizeof(out));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+// Qualify every native address and instruction the stamp rule relies on,
+// then route eventTimeout. Any mismatch leaves it uninstalled.
+bool tglInstallStampFix(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size,bool stamps,bool watch) {
+ struct Site {const char *symbol;uint32_t offset;};
+ static const Site sites[] {
+  {"__ZN12IGScheduler517getActiveContextsE10IGHwCsTypePP17IGHardwareContextPyS3_",0x380EC},
+  {"__ZNK11IGAccelTask9getStampsEv",0x8248},
+  {"__ZN16IntelAccelerator17signalStampUpdateERK8IGBitSetILm64EE",0x2AB4E},
+  {"__ZN19IGAccelEventMachine12eventTimeoutEi",0x15F22},
+ };
+ static const uint8_t lutSCI[] {0x48,0x8D,0x35},lut[] {0x48,0x8D,0x1D},scheduler[] {0x48,0x8B,0xB8,0x50,0x12,0x00,0x00};
+ bool ok=size>0x380EC+0x10;
+ for(const auto &site:sites)ok=ok && patcher.solveSymbol<mach_vm_address_t>(index,site.symbol,address,size)==address+site.offset;
+ patcher.clearError();
+ auto at=[address](uint32_t offset){return reinterpret_cast<const uint8_t *>(address+offset);};
+ ok=ok && !memcmp(at(0x15F5D),lutSCI,sizeof(lutSCI)) && !memcmp(at(0x15F67),lut,sizeof(lut)) &&
+  !memcmp(at(0x15F7B),scheduler,sizeof(scheduler));
+ auto &g=tglStampFix;
+ if(ok) {
+  g.activeContexts=address+0x380EC;g.getStamps=address+0x8248;g.signal=address+0x2AB4E;
+  int32_t d;memcpy(&d,at(0x15F60),4);g.lutSCI=at(0x15F64)+d;
+  memcpy(&d,at(0x15F6A),4);g.lut=at(0x15F6E)+d;
+  KernelPatcher::RouteRequest route {"__ZN19IGAccelEventMachine12eventTimeoutEi",tglStampFixEventTimeout,tglStampFixOrgTimeout};
+  ok=patcher.routeMultiple(index,&route,1,address,size) && tglStampFixOrgTimeout;
+  patcher.clearError();
+ }
+ g.stamps=ok && stamps;g.watch=ok && watch;
+ auto root=IORegistryEntry::getRegistryRoot();
+ if(stamps)root->setProperty("TGLStampFixReady",g.stamps);
+ if(ok)if(auto live=OSSerializer::forTarget(nullptr,tglStampFixSerialize)) {root->setProperty("TGLStampFixLive",live);live->release();}
+ return ok;
+}
+
 
 void tglCSBInitialize(void *streamer,uint32_t flags=0) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];

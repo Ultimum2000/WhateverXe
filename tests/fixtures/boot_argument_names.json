@@ -130,6 +130,7 @@
   ],
   "-wex-noccs": [],
   "-wex-recorder": [],
+  "-wex-tgl-stampfix": [],
   "-wex-gtgov": [],
   "-wex-fliptrace": [],
   "-wex-tc-aux": [
