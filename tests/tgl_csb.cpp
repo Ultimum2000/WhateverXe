@@ -100,8 +100,31 @@ static void eventTests() {
 	check(2, 2, true, 0, Kind::NewQueueComplete, 0, 1);
 	check(2, 2, false, 0, Kind::ElementComplete, 0, 1);
 	check(2, 2, true, 0, Kind::NewQueueComplete, 63, 0);
-	// Captured r82 event3: keep an explicit invalid classification. No bypass.
-	assert(classify(0x0001000000010000ULL).kind == Kind::Invalid);
+	// Captured r82 event3 (ctx 2 -> ctx 2, complete) and the 2026-12-06 panic
+	// entry (ctx 10 -> ctx 10): same identity in both ports, element complete.
+	// Classified, but dispatch stays gated on a second work item (kern_xe.cpp).
+	assert(classify(0x0001000000010000ULL).kind == Kind::ElementCompleteSameContext);
+	{
+		const auto load = classify(0x03FF800000050001ULL);
+		assert(load.kind == Kind::IdleToActive && load.to.id == 10 && load.to.counter == 0);
+		assert(handlerFor(load) == Handler::IdleToActive);
+		const auto same = classify(0x0005000000050000ULL);
+		assert(same.kind == Kind::ElementCompleteSameContext);
+		assert(same.away.id == 10 && same.to.id == 10 && same.away.counter == 0 && same.to.counter == 0);
+		assert(!same.newQueue && same.detail == 0);
+		assert(handlerFor(same) == Handler::ElementSwitch);
+		const auto entry = legacyEntry(same);
+		assert(entry.flags == 0x14 && !(entry.flags & 0x8000));
+		// Donor validator reads ((identity >> 5) & 0x7ff) as the away ID.
+		assert(((entry.identity >> 5) & 0x7FF) == 10);
+		// Same flags/identity as an ordinary element complete away from ctx 10.
+		const auto other = legacyEntry(classify(0x0005000000058000ULL));
+		assert(other.flags == 0x14 && other.identity == entry.identity);
+	}
+	// Equal identities with a wait detail, a preempt, or new detail values: no evidence.
+	for (unsigned detail = 1; detail <= 15; ++detail)
+		check(10, 10, false, detail, Kind::Invalid);
+	check(10, 10, false, 0, Kind::ElementCompleteSameContext);
 	for (unsigned detail = 6; detail <= 15; ++detail) {
 		check(1, 2, false, detail, Kind::Invalid);
 		check(1, idle, true, detail, Kind::Invalid);
@@ -137,14 +160,31 @@ int main(int argc, char **argv) {
 	}
 	assert(handlerFor(classify(0x0000800503FF8000ULL)) == Handler::IncompleteToIdle);
 	assert(handlerFor(classify(0x03FF800003FF8001ULL)) == Handler::IdlePreempt);
-	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::Invalid);
+	assert(handlerFor(classify(0x0001000000010000ULL)) == Handler::ElementSwitch);
 	for (unsigned detail = 1; detail <= 4; ++detail) {
 		assert(handlerFor(classify((static_cast<uint64_t>(0x8000 | detail) << 32) | 0x10000))
 			== Handler::IncompleteElementSwitch);
 	}
 	// Feed the historical sequence through intake and classification together.
-	// Event3's unexplained same-submission transition must not be skipped or
-	// promoted into a made-up lite restore; event4 remains undispatched.
+	// Event3 (same context in both ports) is now an element complete, never a
+	// made-up lite restore; the whole r82 sequence drains.
+	{
+		State state; IO io; fresh(state, io); io.tail = 4;
+		const uint64_t sequence[] {0x03FF800000008001ULL, 0x0000800003FF8000ULL,
+			0x03FF800000010001ULL, 0x0001000000010000ULL, 0x0001000003FF8000ULL};
+		for (unsigned i = 0; i < 5; ++i) io.slots[i] = sequence[i];
+		std::vector<Kind> kinds;
+		auto accept = [&](const Sample &sample) {
+			const auto kind = classify(sample.raw).kind;
+			if (kind == Kind::Invalid || kind == Kind::LiteRestore) return false;
+			kinds.push_back(kind); return true;
+		};
+		assert(drain(state, io, accept) == Error::None && state.head == 4);
+		assert((kinds == std::vector<Kind>{Kind::IdleToActive, Kind::ActiveToIdleComplete,
+			Kind::IdleToActive, Kind::ElementCompleteSameContext, Kind::ActiveToIdleComplete}));
+	}
+	// A consumer that refuses the same-context entry (its second-item gate)
+	// still stops there without replay, and the next entry stays undispatched.
 	{
 		State state; IO io; fresh(state, io); io.tail = 4;
 		const uint64_t sequence[] {0x03FF800000008001ULL, 0x0000800003FF8000ULL,
@@ -152,7 +192,7 @@ int main(int argc, char **argv) {
 		for (unsigned i = 0; i < 5; ++i) io.slots[i] = sequence[i];
 		unsigned accepted = 0, rejected = 0;
 		auto accept = [&](const Sample &sample) {
-			if (classify(sample.raw).kind == Kind::Invalid) { ++rejected; return false; }
+			if (classify(sample.raw).kind == Kind::ElementCompleteSameContext) { ++rejected; return false; }
 			++accepted; return true;
 		};
 		assert(drain(state, io, accept) == Error::Rejected);

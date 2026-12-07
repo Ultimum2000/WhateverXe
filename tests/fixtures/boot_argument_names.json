@@ -132,6 +132,7 @@
   "-wex-recorder": [],
   "-wex-tgl-stampfix": [],
   "-wex-derrmrprobe": [],
+  "-wex-scanlineunmask": [],
   "-wex-gtgov": [],
   "-wex-fliptrace": [],
   "-wex-tc-aux": [

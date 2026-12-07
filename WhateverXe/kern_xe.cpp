@@ -638,7 +638,10 @@ bool tglEarlyReadSerialize(void *,void *,OSSerialize *serializer) {
 // 24 display registers: the 13:13 capture showed pipe A scanning out with PSR1
 // off while the render context stayed parked on WAIT_ON_SCANLINE, so the
 // display-event routing to the render engine and PSR2 are recorded next.
-static constexpr uint32_t wexRecVersion=5, wexRecSlots=1024;
+// Schema 6: render CS IPEHR/ACTHD in each snapshot (is the render engine
+// parked on MI_WAIT_FOR_EVENT?) and counters of real hang signals taken while
+// DERRMR 0x44050 bit 0 (pipe A scanline) was unmasked (-wex-scanlineunmask).
+static constexpr uint32_t wexRecVersion=6, wexRecSlots=1024;
 static constexpr uint64_t wexRecGapNS=250000000; // 250 ms of IRQ silence
 static constexpr size_t wexRecTextCap=192*1024;
 struct WexRecEntry {uint64_t time;uint32_t kind,a,b;uint64_t extra;};
@@ -666,6 +669,8 @@ static const char *wexRecKindName(uint32_t kind) {
   case 5: return "STALL";
   case 6: return "SNAP";
   case 7: return "SILENT";
+  case 8: return "SAMECTX";
+  case 9: return "UNMASK";
  }
  return "?";
 }
@@ -705,6 +710,10 @@ struct WexHangSnap {
  // display stamp range, bit1 engine had an active context, bit2 native
  // returned a channel (real restart), bit3 -wex-tgl-stampfix completed it.
  uint32_t stamp[5];
+ // valid&8: render CS IPEHR (0x2068, current instruction header) and
+ // ACTHD (0x2074), read without forcewake like the display registers
+ // (a power-gated GT reads 0; during a hang the GT is awake).
+ uint32_t ext[2];
 };
 static constexpr uint32_t wexHangCandSlots=8, wexHangFirstSlots=16, wexHangLatestSlots=48;
 static constexpr uint64_t wexHangPollNS=500000000, wexHangSilence1NS=1500000000,
@@ -736,6 +745,12 @@ static uint64_t wexHangIds {}, wexHangCandTaken {}, wexHangPromotedN {}, wexHang
 static WexHangSnap wexHangCandCopy[wexHangCandSlots];
 static uint32_t wexHangCandNext {}, wexHangFirstN {}, wexHangLatestNext {}, wexHangDirty {};
 static uint32_t wexHangStallDue {}, wexHangStop {};
+static constexpr uint32_t wexHangDerrIdx=14; // wexHangRegs[14]==0x44050 (checked at capture)
+// Real hang signals (gpureset/restartskipped/channelrestart) with DERRMR bit 0
+// clear, and of those the ones with the render CS on MI_WAIT_FOR_EVENT: the
+// -wex-scanlineunmask success criterion is that the second stays 0.
+static uint64_t wexHangUnmaskedSignals {}, wexHangUnmaskedWaitEvent {};
+static bool wexHangWaitEvent(uint32_t ipehr) { return (ipehr>>23)==0x03; } // MI_WAIT_FOR_EVENT
 static uint64_t wexHangSilenceFor[2] {};
 static IOSimpleLock *wexHangLock {};
 static char wexHangText[128*1024];
@@ -762,7 +777,7 @@ static void wexHangStore(const WexHangSnap &snap) {
 }
 static void wexHangPublish(IORegistryEntry *root) {
  if(!wexHangLock)return;
- uint32_t n=0, nc=0; uint64_t head[12];
+ uint32_t n=0, nc=0; uint64_t head[14];
  auto prior=IOSimpleLockLockDisableInterrupt(wexHangLock);
  const bool dirty=wexHangDirty!=0; wexHangDirty=0;
  if(dirty) {
@@ -777,6 +792,7 @@ static void wexHangPublish(IORegistryEntry *root) {
  head[0]=wexRecVersion;head[1]=wexHangCandTaken;head[2]=wexHangPromotedN;head[3]=wexHangResetN;
  head[4]=wexHangStoredN;head[5]=wexHangPolls;head[6]=wexHangLastReset;head[7]=wexHangSilenceMax;
  head[8]=wexHangFirstN;head[9]=wexHangLatestNext;head[10]=wexHangLongSilences;head[11]=wexHangStampEvents;
+ head[12]=wexHangUnmaskedSignals;head[13]=wexHangUnmaskedWaitEvent;
  char derr[sizeof(wexDerrSummary)]; uint32_t derrLen=0;
  if(dirty && wexDerrSummaryLen) {derrLen=wexDerrSummaryLen;memcpy(derr,wexDerrSummary,derrLen);}
  IOSimpleLockUnlockEnableInterrupt(wexHangLock,prior);
@@ -790,10 +806,10 @@ static void wexHangPublish(IORegistryEntry *root) {
   memcpy(wexHangText+off,line,l); off+=l;
  };
  cat(snprintf(line,sizeof(line),"WhateverXeHangSnaps schema %u\n",wexRecVersion));
- cat(snprintf(line,sizeof(line),"candidates=%llu promoted=%llu resets=%llu stored=%llu kept=%u polls=%llu silence_max_ms=%llu long_silences=%llu stamp_events=%llu\n",
+ cat(snprintf(line,sizeof(line),"candidates=%llu promoted=%llu resets=%llu stored=%llu kept=%u polls=%llu silence_max_ms=%llu long_silences=%llu stamp_events=%llu hang_signals_bit0_unmasked=%llu of_them_waitevent=%llu\n",
   (unsigned long long)head[1],(unsigned long long)head[2],(unsigned long long)head[3],
   (unsigned long long)head[4],n,(unsigned long long)head[5],(unsigned long long)(head[7]/1000000),
-  (unsigned long long)head[10],(unsigned long long)head[11]));
+  (unsigned long long)head[10],(unsigned long long)head[11],(unsigned long long)head[12],(unsigned long long)head[13]));
  if(derrLen) {memcpy(line,derr,derrLen);cat(static_cast<int>(derrLen));}
  for(uint32_t k=0;k<n+nc && !cut;++k) {
   const bool cand=k>=n;
@@ -803,6 +819,9 @@ static void wexHangPublish(IORegistryEntry *root) {
    cand?"CAND":"SNAP",(unsigned long long)v.id,wexHangCauseName(v.cause),(unsigned long long)v.time,
    (unsigned long long)(v.silence/1000000),v.promoted,v.valid,v.head,v.tail,v.pending,
    (unsigned long long)v.consumed,(unsigned long long)v.resets));
+  if(v.valid&8)cat(snprintf(line,sizeof(line)," rcs ipehr=%08x acthd=%08x waitevent=%u derrmr=%08x scanline_bit0=%s\n",
+   v.ext[0],v.ext[1],wexHangWaitEvent(v.ext[0])?1u:0u,v.regs[wexHangDerrIdx],
+   (v.regs[wexHangDerrIdx]&1)?"masked":"UNMASKED"));
   if(v.valid&4)cat(snprintf(line,sizeof(line)," stamp idx=%u engine=%u returned=0x%x submitted=0x%x behind=%d display=%u active=%u restart=%u fixed=%u\n",
    v.stamp[0],v.stamp[1],v.stamp[2],v.stamp[3],static_cast<int32_t>(v.stamp[3]-v.stamp[2]),
    v.stamp[4]&1,(v.stamp[4]>>1)&1,(v.stamp[4]>>2)&1,(v.stamp[4]>>3)&1));
@@ -876,6 +895,19 @@ static void wexHangPollCall(thread_call_param_t,thread_call_param_t);
 // -wex-derrmrprobe: armed from processKernel; body after the CSB12 engine table.
 static thread_call_t wexDerrCall {};
 static void wexDerrPoll(thread_call_param_t,thread_call_param_t);
+// -wex-scanlineunmask: armed from processKernel; body after the probe.
+static thread_call_t wexUnmaskCall {};
+static void wexUnmaskPoll(thread_call_param_t,thread_call_param_t);
+static void wexUnmaskKick() { if(wexUnmaskCall)thread_call_enter(wexUnmaskCall); } // interrupt-safe
+static void wexUnmaskArm() {
+ if(wexUnmaskCall)return;
+ wexUnmaskCall=thread_call_allocate_with_options(wexUnmaskPoll,nullptr,
+  THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+ if(!wexUnmaskCall) {IORegistryEntry::getRegistryRoot()->setProperty("WEXScanlineUnmask","no-thread-call");return;}
+ uint64_t deadline {};
+ clock_interval_to_deadline(1,kSecondScale,&deadline);
+ thread_call_enter_delayed(wexUnmaskCall,deadline);
+}
 static void wexDerrArm() {
  if(wexDerrCall)return;
  wexDerrCall=thread_call_allocate_with_options(wexDerrPoll,nullptr,
@@ -4817,7 +4849,10 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
 	if(checkKernelArgument("-wex-recorder"))wexRecArm();
-	if(checkKernelArgument("-wex-derrmrprobe"))wexDerrArm();
+	// -wex-scanlineunmask owns 0x44050; the probe's write would fight it, so
+	// the probe is armed only without it (snapshots keep reading 0x44050).
+	if(checkKernelArgument("-wex-scanlineunmask"))wexUnmaskArm();
+	else if(checkKernelArgument("-wex-derrmrprobe"))wexDerrArm();
     // ADLP_LOAD_ONLY_KERNEL: do not enter TGL MMIO/FIA, bootstrap or VM setup.
     const auto physicalEntry=XELP::deviceEntry(xeProfile.identity);
     adlpLoadOnly=physicalEntry && xeProfile.mobileDisplay13() &&
@@ -16427,6 +16462,16 @@ struct TGLCSBEngine {
 // Exact donor kIGHwCsDesc has six 0x79-byte records, IDs0..5. The scheduler's
 // `index > 4` exit is AFTER construction, so it also constructs ID5.
 } tglCSBEngines[6];
+// Same-context element complete (Kind::ElementCompleteSameContext, 2026-12-06
+// CSB12 panic): {schema, dispatched, last uptime ns, last raw, last engine}.
+// The precondition failure path panics, so it has no counter.
+static uint64_t tglCSBSameCtx[5] {1};
+static bool tglCSBSameCtxSerialize(void *,void *,OSSerialize *serializer) {
+ uint64_t q[5];
+ for (unsigned i=0;i<5;++i) q[i]=__atomic_load_n(tglCSBSameCtx+i,__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(q,sizeof(q));if (!data) return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
 
 struct TGLCSBIO {
  uint8_t *streamer, *owner;
@@ -16504,6 +16549,11 @@ static void wexHangCapture(WexHangSnap &v,uint32_t cause,uint64_t silence,bool s
    if(wexHangRegs[i]<=tglHost.barSize-4)v.regs[i]=*reinterpret_cast<volatile uint32_t *>(bar+wexHangRegs[i]);
   }
   v.valid|=2;
+  if(wexHangRegs[wexHangDerrIdx]==0x44050) {
+   v.ext[0]=*reinterpret_cast<volatile uint32_t *>(bar+0x2068);
+   v.ext[1]=*reinterpret_cast<volatile uint32_t *>(bar+0x2074);
+   v.valid|=8;
+  }
  }
 }
 static void wexHangCandidate(uint32_t cause,uint64_t silence) {
@@ -16551,6 +16601,10 @@ static void wexHangSignal(uint32_t cause,const uint32_t *stamp) {
   if(c.id && !c.promoted && c.time<=now && now-c.time<=wexHangPromoteNS) {
    c.promoted=1;wexHangStore(c);++promoted;
   }
+ }
+ if((v.valid&10)==10 && !(v.regs[wexHangDerrIdx]&1)) {
+  ++wexHangUnmaskedSignals;
+  if(wexHangWaitEvent(v.ext[0]))++wexHangUnmaskedWaitEvent;
  }
  wexHangStore(v);wexHangPromotedN+=promoted;wexHangLastReset=now;
  if(cause==4)++wexHangResetN; else ++wexHangStampEvents;
@@ -16712,6 +16766,72 @@ static void wexDerrPoll(thread_call_param_t,thread_call_param_t) {
   nanoseconds_to_absolutetime(static_cast<uint64_t>(wexDerrReadAtMs[p.stage])*1000000ULL,&delta);
   wexDerrAgainAt(p.writeAbs+delta);
  }
+}
+
+// -wex-scanlineunmask (2026-12-06, after the -wex-derrmrprobe result: CPU
+// writes to DERRMR 0x44050 stick, but the LRI writes in Apple's command
+// streams never land, so 0x44050 stays at its reset value 0xffffffff and the
+// pipe A scanline event, bit 0, never reaches the render engine). From the
+// CPU, keep 0x44050 = 0xb077efee: Apple's own generateSync value for a pipe A
+// scanline wait (pipe A scanline unmasked, everything else as after a flip).
+// Written once when the render streamer (the snapshot BAR) exists, then
+// checked every 1 s and right after a GPU wake (resetOnWake kicks the call);
+// rewritten when it drifted. Thread call only; no forcewake (display range).
+// Results: IORegistry root "WEXScanlineUnmask" (dictionary).
+static constexpr uint32_t wexUnmaskValue=0xb077efee, wexUnmaskWaitPolls=600;
+static struct {
+ uint32_t polls, before, lastDrift, armed;
+ uint64_t upNs, firstWriteNs, checks, writes, rewrites, lastDriftNs, wakeKicks;
+ const char *status;
+} wexUnmask {0,0,0,0,0,0,0,0,0,0,0,"waiting-for-accelerator"};
+static void wexUnmaskPublish() {
+ auto &u=wexUnmask;
+ auto d=OSDictionary::withCapacity(12);
+ if(!d)return;
+ if(auto str=OSString::withCString(u.status)) {d->setObject("Status",str);str->release();}
+ char text[200];
+ snprintf(text,sizeof(text),"scanlineunmask status=%s value=%08x before=%08x writes=%llu rewrites=%llu checks=%llu lastdrift=%08x",
+  u.status,wexUnmaskValue,u.before,(unsigned long long)u.writes,(unsigned long long)u.rewrites,
+  (unsigned long long)u.checks,u.lastDrift);
+ if(auto str=OSString::withCString(text)) {d->setObject("Summary",str);str->release();}
+ wexDerrSet(d,"Schema",1,32);wexDerrSet(d,"Value",wexUnmaskValue,32);
+ wexDerrSet(d,"BeforeFirstWrite",u.before,32);wexDerrSet(d,"AcceleratorUpNs",u.upNs,64);
+ wexDerrSet(d,"FirstWriteNs",u.firstWriteNs,64);wexDerrSet(d,"Checks",u.checks,64);
+ wexDerrSet(d,"Writes",u.writes,64);wexDerrSet(d,"Rewrites",u.rewrites,64);
+ wexDerrSet(d,"LastDriftValue",u.lastDrift,32);wexDerrSet(d,"LastDriftNs",u.lastDriftNs,64);
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXScanlineUnmask",d);
+ d->release();
+}
+static void wexUnmaskPoll(thread_call_param_t,thread_call_param_t) {
+ auto &u=wexUnmask;
+ auto bar=wexDerrBar();
+ uint64_t deadline {};
+ clock_interval_to_deadline(1,kSecondScale,&deadline);
+ if(!bar) {
+  if(!u.armed) {
+   if(++u.polls==1)wexUnmaskPublish();
+   if(u.polls>=wexUnmaskWaitPolls) {u.status="no-accelerator-bar";wexUnmaskPublish();return;}
+  } else {u.status="bar-lost";wexUnmaskPublish();} // fail open; keep polling in case it returns
+  thread_call_enter_delayed(wexUnmaskCall,deadline);
+  return;
+ }
+ auto reg=reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg);
+ const uint32_t v=*reg;
+ ++u.checks;
+ bool changed=false;
+ if(u.armed && u.status[0]=='b') {u.status="active";changed=true;} // BAR came back
+ if(!u.armed) {
+  u.armed=1;u.upNs=wexRecNow();u.before=v;
+  *reg=wexUnmaskValue;(void)*reg;
+  u.firstWriteNs=wexRecNow();++u.writes;u.status="active";changed=true;
+  if(wexRecOn())wexRecWrite(9,v,wexUnmaskValue,0);
+ } else if(v!=wexUnmaskValue) {
+  *reg=wexUnmaskValue;(void)*reg;
+  ++u.writes;++u.rewrites;u.lastDrift=v;u.lastDriftNs=wexRecNow();u.status="active";changed=true;
+  if(wexRecOn())wexRecWrite(9,v,wexUnmaskValue,u.rewrites);
+ }
+ if(changed || !(u.checks%60))wexUnmaskPublish(); // counters refresh at least once a minute
+ thread_call_enter_delayed(wexUnmaskCall,deadline);
 }
 
 // IGAccelEventMachine::eventTimeout route (AppleIntelTGLGraphics 16.0.x,
@@ -16932,6 +17052,8 @@ bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   if (data) {root->setProperty("TGLCSB12Live",data);data->release();}
   auto modes=OSSerializer::forTarget(nullptr,tglCSBModeSerialize);
   if (modes) {root->setProperty("TGLCSBModeAtInit",modes);modes->release();}
+  auto same=OSSerializer::forTarget(nullptr,tglCSBSameCtxSerialize);
+  if (same) {root->setProperty("TGLCSB12SameCtxSwitch",same);same->release();}
  }
  tglCSB12Enabled=ok;patcher.clearError();return ok;
 }
@@ -16951,7 +17073,10 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
  }
  return ok;
 }
-void XE::wrapTGLCSBWake(void *streamer) { tglCSBInitialize(streamer); }
+void XE::wrapTGLCSBWake(void *streamer) {
+ tglCSBInitialize(streamer);
+ wexUnmaskKick(); // -wex-scanlineunmask: re-check 0x44050 after a GPU wake (thread call)
+}
 void XE::wrapTGLCSBReset(void *streamer) {
  wexHangOnReset(streamer); // -wex-recorder only; read-only snapshot before reinit
  tglCSBInitialize(streamer);
@@ -16998,6 +17123,31 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
   if (TGLCSB::nativeSemaphoreWait(event) &&
       (*reinterpret_cast<uint32_t *>(io.owner+0x1190)&0x18000))
    return false; // Native dependency retention is disabled; do not lose work.
+  if (event.kind==TGLCSB::Kind::ElementCompleteSameContext) {
+   // Safety check (always on). Donor csbProcessElementSwitch (0x3C5D8):
+   // ContextStatusBufferValidate compares only the away ID with work item
+   // 0's context +0x7C, then the handler dereferences item 1 (0x3C612),
+   // retires item 0 and promotes item 1; an equal item-0/item-1 context is
+   // an explicit native case (0x3C690 skips the switch hint). Dispatch only
+   // when item 0 AND item 1 exist and both contexts carry this ID;
+   // otherwise keep the panic. No GPU-restart fallback.
+   const auto active=*reinterpret_cast<uint32_t *>(io.streamer+0x50);
+   auto item0=active<=1 ? *reinterpret_cast<uint8_t **>(io.streamer+0x30+active*16) : nullptr;
+   auto item1=active<=1 ? *reinterpret_cast<uint8_t **>(io.streamer+0x38+active*16) : nullptr;
+   auto ctx0=item0 ? *reinterpret_cast<uint8_t **>(item0) : nullptr;
+   auto ctx1=item1 ? *reinterpret_cast<uint8_t **>(item1) : nullptr;
+   if (!ctx0 || !ctx1 || *reinterpret_cast<uint32_t *>(ctx0+0x7C)!=event.away.id ||
+       *reinterpret_cast<uint32_t *>(ctx1+0x7C)!=event.to.id) {
+    const uint32_t words[] {entry.flags,entry.identity};
+    tglHostCSBFatal(!item1 ? "SameCtx-second-item-null" : "SameCtx-context-mismatch",words);
+   }
+   __atomic_fetch_add(&tglCSBSameCtx[1],1ULL,__ATOMIC_RELAXED);
+   const uint64_t now=wexRecNow();
+   __atomic_store_n(&tglCSBSameCtx[2],now,__ATOMIC_RELAXED);
+   __atomic_store_n(&tglCSBSameCtx[3],sample.raw,__ATOMIC_RELAXED);
+   __atomic_store_n(&tglCSBSameCtx[4],static_cast<uint64_t>(io.engine),__ATOMIC_RELAXED);
+   if (wexRecOn()) wexRecWrite(8,io.engine,event.away.id,sample.raw); // interrupt-safe append
+  }
   if (handler==2) {
    // r93 faulted at donor3C612: the second work item was null, after the
    // donor's validator had checked only the FIRST item. Keep this fatal but
