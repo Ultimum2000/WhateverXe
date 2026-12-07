@@ -671,6 +671,7 @@ static const char *wexRecKindName(uint32_t kind) {
   case 7: return "SILENT";
   case 8: return "SAMECTX";
   case 9: return "UNMASK";
+  case 10: return "KICK";
  }
  return "?";
 }
@@ -12396,6 +12397,7 @@ static void xelpVideoIRQ(void *bridge,uint64_t *events) {
 }
 
 namespace { bool tglInstallStampFix(KernelPatcher &,size_t,mach_vm_address_t,size_t,bool,bool); } // -wex-tgl-stampfix (defined in the CSB12 section)
+namespace { bool tglInstallScanlineKick(KernelPatcher &,size_t,mach_vm_address_t,size_t); } // -wex-scanlinekick (defined after the stamp fix)
 bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
  if(adlnDetected && tglAcceleratorRequested)dsiBackingHooksReady=processDSIBackingHooks(patcher,index,address,size);
  // -wex-noccs (opt-in, #163): keep compute off the Compute Command Streamer.
@@ -13454,6 +13456,12 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 				if((stamps || watch) && !(recoveryRequested && recoveryOK && hostOK && !adlnDetected &&
 				    tglInstallStampFix(patcher,index,address,size,stamps,watch))) {
 					if(stamps)IORegistryEntry::getRegistryRoot()->setProperty("TGLStampFixReady",false);
+				}
+				// -wex-scanlinekick: same Tiger Lake host-scheduler gate.
+				if(checkKernelArgument("-wex-scanlinekick")) {
+					const bool kick=recoveryRequested && recoveryOK && hostOK && !adlnDetected &&
+						tglInstallScanlineKick(patcher,index,address,size);
+					IORegistryEntry::getRegistryRoot()->setProperty("WEXScanlineKickReady",kick);
 				}
 			}
 			// These resource checks also precede probe/start. Include them in
@@ -16940,6 +16948,105 @@ bool tglInstallStampFix(KernelPatcher &patcher,size_t index,mach_vm_address_t ad
  return ok;
 }
 
+
+// -wex-scanlinekick (2026-12-07). The v61.11 hangs (login, 08:01-08:06 storm)
+// all had the render CS idle with an UNCONSUMED CSB entry (idle -> context,
+// 0x03ff800000510001 in 47 snapshots) while IOServiceTerminateThread sat in
+// IGAccelCommandQueue::commandQueueStop -> finishEvent -> eventTimeout ->
+// IGScheduler5::checkForProgress (0x37F7E). That loop "kicks" every streamer
+// in owner+0x1300 with contextSwitchInterruptOccurred() (which only signals
+// the streamer's IOInterruptEventSource, streamer+0x58) and then blocks for
+// 100 us, up to 25000 times, waiting for streamer+0x1C40 (retired-work count)
+// to move. The kick never got processed: the terminating thread runs stop()
+// under IOWorkLoop::runAction, i.e. it holds the workloop gate the interrupt
+// action (handleSoftwareContextSwitchInterrupt, 0x39C9C) needs, so the CSB is
+// never drained and every wait ends in a GPU reset.
+// With the boot-arg, when checkForProgress is entered ON the thread that holds
+// that streamer's workloop gate, run the interrupt action inline (exactly what
+// the workloop would run, under the same gate and the handler's own 0x1C38
+// reentrancy flag), every 2 ms for up to 100 ms, and return true as soon as
+// the retired-work count moves. Otherwise (not in gate, cap reached, no
+// progress) Apple's checkForProgress runs unchanged, so its reset path stays.
+// Thread context only (checkForProgress itself blocks). Counted in
+// WEXScanlineKick and as KICK recorder records.
+using TGLSWCSInterrupt=void (*)(void *,void *,int);
+static mach_vm_address_t tglKickOrgProgress {};
+static TGLSWCSInterrupt tglKickHandler {};
+static constexpr uint32_t tglKickTries=50, tglKickSleepMs=2, tglKickBootCap=512;
+// {schema, calls, in gate, not in gate, resumed, failed, inline runs, capped, last ns}
+static uint64_t tglKick[9] {1};
+static bool tglKickSerialize(void *,void *,OSSerialize *serializer) {
+ uint64_t q[9];
+ for (unsigned i=0;i<9;++i) q[i]=__atomic_load_n(tglKick+i,__ATOMIC_RELAXED);
+ auto data=OSData::withBytes(q,sizeof(q));if (!data) return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+static bool tglKickCheckForProgress(void *scheduler,uint32_t type) {
+ auto org=FunctionCast(tglKickCheckForProgress,tglKickOrgProgress);
+ auto sched=static_cast<uint8_t *>(scheduler);
+ const uint32_t engine=type&0xFF;
+ auto owner=sched ? *reinterpret_cast<uint8_t **>(sched+0x10) : nullptr;
+ if (!owner || (owner[0x1190]&0x20) || engine>5 || !tglKickHandler) return org(scheduler,type);
+ auto streamer=*reinterpret_cast<uint8_t **>(sched+0xCA0+engine*8);
+ if (!streamer || streamer[0x1C00]) return org(scheduler,type);
+ __atomic_fetch_add(&tglKick[1],1ULL,__ATOMIC_RELAXED);
+ auto source=OSDynamicCast(IOEventSource,*reinterpret_cast<OSObject **>(streamer+0x58));
+ auto loop=source ? source->getWorkLoop() : nullptr;
+ if (!loop || !loop->inGate()) {
+  __atomic_fetch_add(&tglKick[3],1ULL,__ATOMIC_RELAXED);
+  if (wexRecOn()) wexRecWrite(10,engine,2,0);
+  return org(scheduler,type);
+ }
+ __atomic_fetch_add(&tglKick[2],1ULL,__ATOMIC_RELAXED);
+ if (__atomic_load_n(&tglKick[2],__ATOMIC_RELAXED)>tglKickBootCap) {
+  __atomic_fetch_add(&tglKick[7],1ULL,__ATOMIC_RELAXED);
+  return org(scheduler,type);
+ }
+ auto progress=reinterpret_cast<volatile uint64_t *>(streamer+0x1C40);
+ const uint64_t base=*progress;
+ for (uint32_t i=0;i<tglKickTries;++i) {
+  tglKickHandler(streamer,source,1);
+  __atomic_fetch_add(&tglKick[6],1ULL,__ATOMIC_RELAXED);
+  if (static_cast<int32_t>(static_cast<uint32_t>(*progress-base))>0) {
+   __atomic_fetch_add(&tglKick[4],1ULL,__ATOMIC_RELAXED);
+   __atomic_store_n(&tglKick[8],wexRecNow(),__ATOMIC_RELAXED);
+   if (wexRecOn()) {wexRecWrite(10,engine,1,i+1);wexRecKick();}
+   return true;
+  }
+  IOSleep(tglKickSleepMs);
+ }
+ __atomic_fetch_add(&tglKick[5],1ULL,__ATOMIC_RELAXED);
+ if (wexRecOn()) {wexRecWrite(10,engine,0,tglKickTries);wexRecKick();}
+ return org(scheduler,type); // Apple's own wait and, if still stuck, its reset
+}
+bool tglInstallScanlineKick(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
+ const char *progress="__ZN12IGScheduler516checkForProgressE10IGHwCsType";
+ const char *handler="__ZN26IGHardwareCommandStreamer536handleSoftwareContextSwitchInterruptEP22IOInterruptEventSourcei";
+ bool ok=size>0x3805F && patcher.solveSymbol<mach_vm_address_t>(index,progress,address,size)==address+0x37F7E &&
+  patcher.solveSymbol<mach_vm_address_t>(index,handler,address,size)==address+0x39C9C;
+ patcher.clearError();
+ // Verify the layout this relies on: checkForProgress reads owner+0x1190 bit
+ // 0x20, streamers at scheduler+0xCA0 and their +0x1C40 count; the handler
+ // checks +0x1C00 and takes the +0x1C38 flag.
+ static const uint8_t p0[] {0x41,0xF6,0x85,0x90,0x11,0x00,0x00,0x20}, // testb $0x20,0x1190(%r13)
+  p1[] {0x4A,0x8B,0x84,0xE7,0xA0,0x0C,0x00,0x00},                     // movq 0xca0(%rdi,%r12,8),%rax
+  p2[] {0x48,0x8B,0x80,0x40,0x1C,0x00,0x00},                          // movq 0x1c40(%rax),%rax
+  h0[] {0x80,0xBF,0x00,0x1C,0x00,0x00,0x00},                          // cmpb $0,0x1c00(%rdi)
+  h1[] {0x4C,0x8D,0xB7,0x38,0x1C,0x00,0x00};                          // leaq 0x1c38(%rdi),%r14
+ auto at=[address](uint32_t offset){return reinterpret_cast<const uint8_t *>(address+offset);};
+ ok=ok && !memcmp(at(0x37F90),p0,sizeof(p0)) && !memcmp(at(0x37FA5),p1,sizeof(p1)) &&
+  !memcmp(at(0x37FAD),p2,sizeof(p2)) && !memcmp(at(0x39CAA),h0,sizeof(h0)) && !memcmp(at(0x39CCB),h1,sizeof(h1));
+ if (ok) {
+  tglKickHandler=reinterpret_cast<TGLSWCSInterrupt>(address+0x39C9C);
+  KernelPatcher::RouteRequest route {progress,tglKickCheckForProgress,tglKickOrgProgress};
+  ok=patcher.routeMultiple(index,&route,1,address,size) && tglKickOrgProgress;
+  patcher.clearError();
+ }
+ if (ok) if (auto live=OSSerializer::forTarget(nullptr,tglKickSerialize)) {
+  IORegistryEntry::getRegistryRoot()->setProperty("WEXScanlineKick",live);live->release();
+ }
+ return ok;
+}
 
 void tglCSBInitialize(void *streamer,uint32_t flags=0) {
  TGLCSBIO io(streamer,flags);auto &engine=tglCSBEngines[io.engine];

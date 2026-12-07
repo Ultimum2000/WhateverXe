@@ -133,6 +133,7 @@
   "-wex-tgl-stampfix": [],
   "-wex-derrmrprobe": [],
   "-wex-scanlineunmask": [],
+  "-wex-scanlinekick": [],
   "-wex-gtgov": [],
   "-wex-fliptrace": [],
   "-wex-tc-aux": [
