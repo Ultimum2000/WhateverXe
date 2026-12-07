@@ -16571,10 +16571,12 @@ static void wexHangOnReset(void *streamer) {
 // flip/sync, yet all iter4 snapshots read 0xffffffff (the reset value). This
 // tells the two readings apart, once per boot, from thread context only:
 //  1. wait for the render streamer (the snapshot BAR) plus 60 s;
-//  2. read 0x44050/0x44054, then sample 0x44050 every ~2 ms (IOSleep) for
-//     ~1 s (500 reads) counting non-0xffffffff values and keeping 8 distinct values;
+//  2. read 0x44050/0x44054 once;
 //  3. write 0x44050 = 0xb077efef (exactly what Apple writes after a flip)
-//     and read it back at once, after 1 ms, 1 s, 10 s and 60 s.
+//     and read it back at once and after 1 ms;
+//  4. sample 0x44050 every ~2 ms (IOSleep) for ~1 s (500 reads): count
+//     non-0xffffffff and non-written values, note the first change and keep
+//     8 distinct values; then read back again 1 s, 10 s and 60 s after the write.
 // Same access as the hang snapshots: the render streamer's owner BAR, no
 // forcewake (display range). That one write is the only MMIO write; no BAR
 // or no streamer within 10 minutes publishes a status and stops.
@@ -16585,11 +16587,11 @@ static constexpr uint32_t wexDerrReg=0x44050, wexDerrReg2=0x44054, wexDerrValue=
 static const char *const wexDerrReadName[wexDerrReads] {"0ms","1ms","1s","10s","60s"};
 static const uint32_t wexDerrReadAtMs[wexDerrReads] {0,1,1000,10000,60000};
 static struct {
- uint32_t stage, polls, before, before2, nonFF, distinctN, samples;
+ uint32_t stage, polls, before, before2, nonFF, notWritten, firstChangeValue, distinctN, samples;
  uint32_t distinct[wexDerrKeep], readValue[wexDerrReads], readValue2[wexDerrReads];
- uint64_t upNs, beforeNs, sampleStartNs, sampleEndNs, writeNs, writeAbs, readNs[wexDerrReads];
+ uint64_t upNs, beforeNs, sampleStartNs, sampleEndNs, firstChangeNs, writeNs, writeAbs, readNs[wexDerrReads];
  const char *status;
-} wexDerr {0,0,0,0,0,0,0,{},{},{},0,0,0,0,0,0,{},"waiting-for-accelerator"};
+} wexDerr {0,0,0,0,0,0,0,0,0,{},{},{},0,0,0,0,0,0,0,{},"waiting-for-accelerator"};
 static volatile uint8_t *wexDerrBar() {
  auto streamer=static_cast<uint8_t *>(tglCSBEngines[0].streamer);
  if(!streamer || tglHost.barSize<0x1000000 || wexDerrReg2>tglHost.barSize-4)return nullptr;
@@ -16603,11 +16605,16 @@ static void wexDerrPublish() {
  auto &p=wexDerr;
  char text[sizeof(wexDerrSummary)]; size_t len=0;
  auto add=[&](int w) { if(w>0)len+=static_cast<size_t>(w); if(len>=sizeof(text))len=sizeof(text)-1; };
- add(snprintf(text,sizeof(text),"derrmrprobe status=%s before=%08x/%08x samples=%u nonff=%u distinct=",
-  p.status,p.before,p.before2,p.samples,p.nonFF));
+ add(snprintf(text,sizeof(text),"derrmrprobe status=%s before=%08x/%08x wrote=%08x",
+  p.status,p.before,p.before2,wexDerrValue));
+ for(uint32_t i=0;i<2;++i)if(p.readNs[i])
+  add(snprintf(text+len,sizeof(text)-len," %s=%08x/%08x",wexDerrReadName[i],p.readValue[i],p.readValue2[i]));
+ add(snprintf(text+len,sizeof(text)-len," samples=%u nonff=%u notwritten=%u",p.samples,p.nonFF,p.notWritten));
+ if(p.firstChangeNs)add(snprintf(text+len,sizeof(text)-len," firstchange=+%lluus:%08x",
+  (unsigned long long)((p.firstChangeNs-p.writeNs)/1000),p.firstChangeValue));
+ add(snprintf(text+len,sizeof(text)-len," distinct="));
  for(uint32_t i=0;i<p.distinctN;++i)add(snprintf(text+len,sizeof(text)-len,"%s%08x",i?",":"",p.distinct[i]));
- add(snprintf(text+len,sizeof(text)-len," wrote=%08x",wexDerrValue));
- for(uint32_t i=0;i<wexDerrReads;++i)if(p.readNs[i])
+ for(uint32_t i=2;i<wexDerrReads;++i)if(p.readNs[i])
   add(snprintf(text+len,sizeof(text)-len," %s=%08x/%08x",wexDerrReadName[i],p.readValue[i],p.readValue2[i]));
  add(snprintf(text+len,sizeof(text)-len,"\n"));
  if(wexHangLock) {
@@ -16625,6 +16632,8 @@ static void wexDerrPublish() {
  wexDerrSet(d,"Before44050",p.before,32);wexDerrSet(d,"Before44054",p.before2,32);wexDerrSet(d,"BeforeNs",p.beforeNs,64);
  wexDerrSet(d,"SampleCount",p.samples,32);wexDerrSet(d,"SampleNotFFFFFFFF",p.nonFF,32);
  wexDerrSet(d,"SampleStartNs",p.sampleStartNs,64);wexDerrSet(d,"SampleEndNs",p.sampleEndNs,64);
+ wexDerrSet(d,"SampleNotWritten",p.notWritten,32);
+ wexDerrSet(d,"FirstChangeNs",p.firstChangeNs,64);wexDerrSet(d,"FirstChangeValue",p.firstChangeValue,32);
  if(auto a=OSArray::withCapacity(wexDerrKeep)) {
   for(uint32_t i=0;i<p.distinctN;++i)if(auto n=OSNumber::withNumber(p.distinct[i],32)) {a->setObject(n);n->release();}
   d->setObject("SampleDistinct",a);a->release();
@@ -16670,23 +16679,26 @@ static void wexDerrPoll(thread_call_param_t,thread_call_param_t) {
   p.beforeNs=wexRecNow();
   p.before=*reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg);
   p.before2=*reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg2);
-  p.sampleStartNs=wexRecNow();
-  for(uint32_t i=0;i<wexDerrSamples;++i) {
-   const uint32_t v=*reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg);
-   ++p.samples;
-   if(v!=0xffffffff)++p.nonFF;
-   bool seen=false;
-   for(uint32_t k=0;k<p.distinctN;++k)if(p.distinct[k]==v) {seen=true;break;}
-   if(!seen && p.distinctN<wexDerrKeep)p.distinct[p.distinctN++]=v;
-   IOSleep(2); // thread call context; SampleStartNs/EndNs give the real window
-  }
-  p.sampleEndNs=wexRecNow();
   // The single write: the value Apple's generateFlip/generateSync write.
   *reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg)=wexDerrValue;
   clock_get_uptime(&p.writeAbs);p.writeNs=wexRecNow();
   wexDerrRead(bar,0);
   IODelay(1000);
   wexDerrRead(bar,1);
+  p.status="written-sampling";wexDerrPublish();
+  // Then ~1 s of reads ~2 ms apart: shows when (and to what) it changes.
+  p.sampleStartNs=wexRecNow();
+  for(uint32_t i=0;i<wexDerrSamples;++i) {
+   const uint32_t v=*reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg);
+   ++p.samples;
+   if(v!=0xffffffff)++p.nonFF;
+   if(v!=wexDerrValue) {++p.notWritten;if(!p.firstChangeNs) {p.firstChangeNs=wexRecNow();p.firstChangeValue=v;}}
+   bool seen=false;
+   for(uint32_t k=0;k<p.distinctN;++k)if(p.distinct[k]==v) {seen=true;break;}
+   if(!seen && p.distinctN<wexDerrKeep)p.distinct[p.distinctN++]=v;
+   IOSleep(2); // thread call context; SampleStartNs/EndNs give the real window
+  }
+  p.sampleEndNs=wexRecNow();
   p.stage=2;p.status="written";wexDerrPublish();
  }
  else if(p.stage>=2 && p.stage<=4) {
