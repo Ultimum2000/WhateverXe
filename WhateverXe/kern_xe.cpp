@@ -739,6 +739,10 @@ static uint32_t wexHangStallDue {}, wexHangStop {};
 static uint64_t wexHangSilenceFor[2] {};
 static IOSimpleLock *wexHangLock {};
 static char wexHangText[128*1024];
+// -wex-derrmrprobe one-line summary (written by the probe under wexHangLock;
+// see wexDerrPoll after the CSB12 engine table).
+static char wexDerrSummary[320];
+static uint32_t wexDerrSummaryLen {};
 static const char *wexHangCauseName(uint32_t cause) {
  switch(cause) {
   case 1: return "silence1.5s";
@@ -773,6 +777,8 @@ static void wexHangPublish(IORegistryEntry *root) {
  head[0]=wexRecVersion;head[1]=wexHangCandTaken;head[2]=wexHangPromotedN;head[3]=wexHangResetN;
  head[4]=wexHangStoredN;head[5]=wexHangPolls;head[6]=wexHangLastReset;head[7]=wexHangSilenceMax;
  head[8]=wexHangFirstN;head[9]=wexHangLatestNext;head[10]=wexHangLongSilences;head[11]=wexHangStampEvents;
+ char derr[sizeof(wexDerrSummary)]; uint32_t derrLen=0;
+ if(dirty && wexDerrSummaryLen) {derrLen=wexDerrSummaryLen;memcpy(derr,wexDerrSummary,derrLen);}
  IOSimpleLockUnlockEnableInterrupt(wexHangLock,prior);
  root->setProperty("WhateverXeHangSnapsHead",head,sizeof(head));
  if(!dirty)return;
@@ -788,6 +794,7 @@ static void wexHangPublish(IORegistryEntry *root) {
   (unsigned long long)head[1],(unsigned long long)head[2],(unsigned long long)head[3],
   (unsigned long long)head[4],n,(unsigned long long)head[5],(unsigned long long)(head[7]/1000000),
   (unsigned long long)head[10],(unsigned long long)head[11]));
+ if(derrLen) {memcpy(line,derr,derrLen);cat(static_cast<int>(derrLen));}
  for(uint32_t k=0;k<n+nc && !cut;++k) {
   const bool cand=k>=n;
   const auto &v=cand?wexHangCandCopy[k-n]:wexHangCopy[k];
@@ -866,6 +873,18 @@ static void wexRecPublishCall(thread_call_param_t,thread_call_param_t) { wexRecP
 // table (wexHangPollCall).
 static thread_call_t wexHangCall {};
 static void wexHangPollCall(thread_call_param_t,thread_call_param_t);
+// -wex-derrmrprobe: armed from processKernel; body after the CSB12 engine table.
+static thread_call_t wexDerrCall {};
+static void wexDerrPoll(thread_call_param_t,thread_call_param_t);
+static void wexDerrArm() {
+ if(wexDerrCall)return;
+ wexDerrCall=thread_call_allocate_with_options(wexDerrPoll,nullptr,
+  THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+ if(!wexDerrCall) {IORegistryEntry::getRegistryRoot()->setProperty("WEXDerrmrProbe","no-thread-call");return;}
+ uint64_t deadline {};
+ clock_interval_to_deadline(5,kSecondScale,&deadline);
+ thread_call_enter_delayed(wexDerrCall,deadline);
+}
 static void wexHangArmPoll() {
  if(!wexHangCall || __atomic_load_n(&wexHangStop,__ATOMIC_RELAXED))return;
  uint64_t deadline {};
@@ -4798,6 +4817,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
 	if(checkKernelArgument("-wex-recorder"))wexRecArm();
+	if(checkKernelArgument("-wex-derrmrprobe"))wexDerrArm();
     // ADLP_LOAD_ONLY_KERNEL: do not enter TGL MMIO/FIA, bootstrap or VM setup.
     const auto physicalEntry=XELP::deviceEntry(xeProfile.identity);
     adlpLoadOnly=physicalEntry && xeProfile.mobileDisplay13() &&
@@ -16543,6 +16563,143 @@ static void wexHangSignal(uint32_t cause,const uint32_t *stamp) {
 static void wexHangOnReset(void *streamer) {
  if(!wexRecOn() || !wexHangLock || streamer!=tglCSBEngines[0].streamer)return;
  wexHangSignal(4,nullptr);
+}
+
+// -wex-derrmrprobe (2026-12-06 scanline lead). Apple's TGL accelerator
+// unmasks a pipe's scanline bit in DERRMR 0x44050 from the command stream
+// around each MI_WAIT_FOR_EVENT and re-masks it to 0xb077efef after every
+// flip/sync, yet all iter4 snapshots read 0xffffffff (the reset value). This
+// tells the two readings apart, once per boot, from thread context only:
+//  1. wait for the render streamer (the snapshot BAR) plus 60 s;
+//  2. read 0x44050/0x44054, then sample 0x44050 every ~2 ms (IOSleep) for
+//     ~1 s (500 reads) counting non-0xffffffff values and keeping 8 distinct values;
+//  3. write 0x44050 = 0xb077efef (exactly what Apple writes after a flip)
+//     and read it back at once, after 1 ms, 1 s, 10 s and 60 s.
+// Same access as the hang snapshots: the render streamer's owner BAR, no
+// forcewake (display range). That one write is the only MMIO write; no BAR
+// or no streamer within 10 minutes publishes a status and stops.
+// Results: IORegistry root "WEXDerrmrProbe" (dictionary; Summary is hex
+// text) and one "derrmrprobe" line in WhateverXeHangSnaps.
+static constexpr uint32_t wexDerrReg=0x44050, wexDerrReg2=0x44054, wexDerrValue=0xb077efef,
+ wexDerrSamples=500, wexDerrKeep=8, wexDerrPolls=120, wexDerrReads=5;
+static const char *const wexDerrReadName[wexDerrReads] {"0ms","1ms","1s","10s","60s"};
+static const uint32_t wexDerrReadAtMs[wexDerrReads] {0,1,1000,10000,60000};
+static struct {
+ uint32_t stage, polls, before, before2, nonFF, distinctN, samples;
+ uint32_t distinct[wexDerrKeep], readValue[wexDerrReads], readValue2[wexDerrReads];
+ uint64_t upNs, beforeNs, sampleStartNs, sampleEndNs, writeNs, writeAbs, readNs[wexDerrReads];
+ const char *status;
+} wexDerr {0,0,0,0,0,0,0,{},{},{},0,0,0,0,0,0,{},"waiting-for-accelerator"};
+static volatile uint8_t *wexDerrBar() {
+ auto streamer=static_cast<uint8_t *>(tglCSBEngines[0].streamer);
+ if(!streamer || tglHost.barSize<0x1000000 || wexDerrReg2>tglHost.barSize-4)return nullptr;
+ auto owner=*reinterpret_cast<uint8_t **>(streamer+0x10);
+ return owner ? *reinterpret_cast<volatile uint8_t **>(owner+0x1240) : nullptr;
+}
+static void wexDerrSet(OSDictionary *d,const char *key,uint64_t value,unsigned bits) {
+ if(auto n=OSNumber::withNumber(value,bits)) {d->setObject(key,n);n->release();}
+}
+static void wexDerrPublish() {
+ auto &p=wexDerr;
+ char text[sizeof(wexDerrSummary)]; size_t len=0;
+ auto add=[&](int w) { if(w>0)len+=static_cast<size_t>(w); if(len>=sizeof(text))len=sizeof(text)-1; };
+ add(snprintf(text,sizeof(text),"derrmrprobe status=%s before=%08x/%08x samples=%u nonff=%u distinct=",
+  p.status,p.before,p.before2,p.samples,p.nonFF));
+ for(uint32_t i=0;i<p.distinctN;++i)add(snprintf(text+len,sizeof(text)-len,"%s%08x",i?",":"",p.distinct[i]));
+ add(snprintf(text+len,sizeof(text)-len," wrote=%08x",wexDerrValue));
+ for(uint32_t i=0;i<wexDerrReads;++i)if(p.readNs[i])
+  add(snprintf(text+len,sizeof(text)-len," %s=%08x/%08x",wexDerrReadName[i],p.readValue[i],p.readValue2[i]));
+ add(snprintf(text+len,sizeof(text)-len,"\n"));
+ if(wexHangLock) {
+  auto prior=IOSimpleLockLockDisableInterrupt(wexHangLock);
+  memcpy(wexDerrSummary,text,len);wexDerrSummaryLen=static_cast<uint32_t>(len);wexHangDirty=1;
+  IOSimpleLockUnlockEnableInterrupt(wexHangLock,prior);
+ }
+ auto d=OSDictionary::withCapacity(24);
+ if(!d)return;
+ if(len)text[len-1]=0; // drop the newline for the registry copy
+ if(auto str=OSString::withCString(text)) {d->setObject("Summary",str);str->release();}
+ if(auto str=OSString::withCString(p.status)) {d->setObject("Status",str);str->release();}
+ wexDerrSet(d,"Schema",1,32);
+ wexDerrSet(d,"AcceleratorUpNs",p.upNs,64);
+ wexDerrSet(d,"Before44050",p.before,32);wexDerrSet(d,"Before44054",p.before2,32);wexDerrSet(d,"BeforeNs",p.beforeNs,64);
+ wexDerrSet(d,"SampleCount",p.samples,32);wexDerrSet(d,"SampleNotFFFFFFFF",p.nonFF,32);
+ wexDerrSet(d,"SampleStartNs",p.sampleStartNs,64);wexDerrSet(d,"SampleEndNs",p.sampleEndNs,64);
+ if(auto a=OSArray::withCapacity(wexDerrKeep)) {
+  for(uint32_t i=0;i<p.distinctN;++i)if(auto n=OSNumber::withNumber(p.distinct[i],32)) {a->setObject(n);n->release();}
+  d->setObject("SampleDistinct",a);a->release();
+ }
+ wexDerrSet(d,"WriteValue",wexDerrValue,32);wexDerrSet(d,"WriteNs",p.writeNs,64);
+ if(auto a=OSArray::withCapacity(wexDerrReads)) {
+  for(uint32_t i=0;i<wexDerrReads;++i) {
+   if(!p.readNs[i])continue;
+   auto r=OSDictionary::withCapacity(5);if(!r)continue;
+   if(auto str=OSString::withCString(wexDerrReadName[i])) {r->setObject("After",str);str->release();}
+   wexDerrSet(r,"TargetMs",wexDerrReadAtMs[i],32);wexDerrSet(r,"Ns",p.readNs[i],64);
+   wexDerrSet(r,"Value44050",p.readValue[i],32);wexDerrSet(r,"Value44054",p.readValue2[i],32);
+   a->setObject(r);r->release();
+  }
+  d->setObject("Readback",a);a->release();
+ }
+ IORegistryEntry::getRegistryRoot()->setProperty("WEXDerrmrProbe",d);
+ d->release();
+ if(wexRecCall)wexRecKick(); // republish the hang text with the summary line
+}
+static void wexDerrAgainAt(uint64_t abs) { thread_call_enter_delayed(wexDerrCall,abs); }
+static void wexDerrRead(volatile uint8_t *bar,uint32_t i) {
+ wexDerr.readValue[i]=*reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg);
+ wexDerr.readValue2[i]=*reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg2);
+ wexDerr.readNs[i]=wexRecNow();
+}
+static void wexDerrPoll(thread_call_param_t,thread_call_param_t) {
+ auto &p=wexDerr;
+ auto bar=wexDerrBar();
+ if(p.stage==0) {
+  if(!bar) {
+   if(++p.polls>=wexDerrPolls) {p.status="no-accelerator-bar";p.stage=9;wexDerrPublish();return;}
+   if(p.polls==1)wexDerrPublish(); // shows the probe is armed
+   uint64_t deadline {};clock_interval_to_deadline(5,kSecondScale,&deadline);wexDerrAgainAt(deadline);
+   return;
+  }
+  p.upNs=wexRecNow();p.stage=1;p.status="accelerator-up-waiting-60s";wexDerrPublish();
+  uint64_t deadline {};clock_interval_to_deadline(60,kSecondScale,&deadline);wexDerrAgainAt(deadline);
+  return;
+ }
+ if(!bar) {p.status="bar-lost";p.stage=9;wexDerrPublish();return;} // fail open
+ if(p.stage==1) {
+  p.beforeNs=wexRecNow();
+  p.before=*reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg);
+  p.before2=*reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg2);
+  p.sampleStartNs=wexRecNow();
+  for(uint32_t i=0;i<wexDerrSamples;++i) {
+   const uint32_t v=*reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg);
+   ++p.samples;
+   if(v!=0xffffffff)++p.nonFF;
+   bool seen=false;
+   for(uint32_t k=0;k<p.distinctN;++k)if(p.distinct[k]==v) {seen=true;break;}
+   if(!seen && p.distinctN<wexDerrKeep)p.distinct[p.distinctN++]=v;
+   IOSleep(2); // thread call context; SampleStartNs/EndNs give the real window
+  }
+  p.sampleEndNs=wexRecNow();
+  // The single write: the value Apple's generateFlip/generateSync write.
+  *reinterpret_cast<volatile uint32_t *>(bar+wexDerrReg)=wexDerrValue;
+  clock_get_uptime(&p.writeAbs);p.writeNs=wexRecNow();
+  wexDerrRead(bar,0);
+  IODelay(1000);
+  wexDerrRead(bar,1);
+  p.stage=2;p.status="written";wexDerrPublish();
+ }
+ else if(p.stage>=2 && p.stage<=4) {
+  wexDerrRead(bar,p.stage);
+  ++p.stage;
+  if(p.stage==5)p.status="done";
+  wexDerrPublish();
+ }
+ if(p.stage>=2 && p.stage<=4) {
+  uint64_t delta {};
+  nanoseconds_to_absolutetime(static_cast<uint64_t>(wexDerrReadAtMs[p.stage])*1000000ULL,&delta);
+  wexDerrAgainAt(p.writeAbs+delta);
+ }
 }
 
 // IGAccelEventMachine::eventTimeout route (AppleIntelTGLGraphics 16.0.x,
