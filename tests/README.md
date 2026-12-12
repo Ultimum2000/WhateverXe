@@ -327,3 +327,8 @@ boundary. The existing Display13 PWM branch also makes no AUX calls and preserve
 the modeled sink. `profile_admission` and `framebuffer_common[_native]` separately
 protect Display12 backend selection and installation dispatch; their combination
 is not a full kernel startup replay.
+
+### Tiger Lake POSH experiment
+The automatically discovered tgl_noposh CPU job checks native clone bit semantics, engine filtering, idempotence and invalid image rejection. It cannot establish live context retirement, visual accuracy or power impact.
+
+For the opt-in community comparison, run `python3 community/replay.py . /path/to/AppleIntelTGLGraphics` with the original 16.0.32 executable. The standalone replay exercises the qualification function, rejects mutations at nine sites and feeds synthetic contexts through the production restore wrapper. It checks observation, suppression and disabled states with modeled native calls. It does not exercise Lilu routing, actual GPU execution or reset recovery.

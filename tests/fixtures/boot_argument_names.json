@@ -116,6 +116,8 @@
     "-n97displaytrace"
   ],
   "-wex-tgl-edp-keep": [],
+  "-wex-tgl-no-posh": [],
+  "-wex-tgl-posh-count": [],
   "-wex-tgl-off": [
     "-igfxtgloff"
   ],

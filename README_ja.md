@@ -1,5 +1,6 @@
 # WhateverXe
 
+> 非公式の実験用ブランチです。上流の公式リリースとは別に、[TGL-Test-01 のテスト手順](community/TESTING.md)を参照してください。
 [English](README.md)
 
 WhateverXeは、WhateverGreenを基に開発した、一部のIntel Xe-LP内蔵GPU向けにAppleのグラフィックスドライバーを適応させるLiluプラグインです。
