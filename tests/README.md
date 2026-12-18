@@ -12,6 +12,15 @@ the mandatory local dependencies of each OS's actual VA driver and exercises
 the production WebKit GPU access decision for their installed paths. The
 kernel signing queries are modeled. Safari playback requires a separate test.
 
+`tgl_gtclock` compares the `wexgt=1` frequency decisions with a separate
+transcription of Linux i915 `intel_rps.c` over random busy, park, unpark and
+limit sequences, and checks the `wexgt=2` mask never contains render gating.
+`tgl_gtclock_runtime` runs the production adapter (release and DEBUG) against
+modeled registers, forcewake, clock and thread calls: no write without its
+argument bit, no access that needs forcewake while the GPU is idle, recovery
+after wake, reset and foreign writes. Real concurrency, punit behavior and
+power are hardware observations.
+
 `tgl_retained_depth` exercises the Display12 partial-mode callback for RGB
 eDP, fixed external DP and DP Alt Mode. It checks 6/8/10 bpc and a 12-bpc stream
 with the donor’s reserved dither target corrected or with dithering off, independent port ownership, full modesets, VSC signaling, and

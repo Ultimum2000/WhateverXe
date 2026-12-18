@@ -1,6 +1,6 @@
 # WhateverXe
 
-> Unofficial [TGL-Test-01 testing guide](community/TESTING.md). This experimental branch is independent of upstream releases.
+> Unofficial Tiger Lake GT2 clock experiment. [Measurements, build and rollback](community/CLOCK.md). Source only.
 [日本語](README_ja.md)
 
 WhateverXe is a Lilu plugin, derived from WhateverGreen, that adapts Apple graphics drivers for selected Intel Xe-LP integrated GPUs.
