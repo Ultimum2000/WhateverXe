@@ -1,3 +1,4 @@
+#include "kern_tgl_gtclock.hpp"
 #include "kern_display13_color.hpp"
 #include <mach/clock.h>
 #include <IOKit/IOMessage.h>
@@ -141,6 +142,9 @@ void endTGLBootMode(void *path) {
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSData.h>
+// File scope on purpose: inside the namespace below these would be different functions.
+static uint32_t wexGTAnswer(uint32_t cap); // wexgt=, after the CSB12 engine table
+static void wexGTArm();
 
 extern "C" const char version[];
 extern "C" void tglHangPreStopWake(void *,bool,unsigned,unsigned,void *);
@@ -1072,9 +1076,10 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
    auto base=*reinterpret_cast<volatile uint8_t **>(access+0x50);
    if(base) {
     const uint32_t caps=*reinterpret_cast<volatile uint32_t *>(base+0x145998);
-    const uint32_t encoded=tglHostRPSEncode(*reinterpret_cast<uint32_t *>(c+0xec8),
+    const uint32_t cap=tglHostRPSEncode(*reinterpret_cast<uint32_t *>(c+0xec8),
       *reinterpret_cast<uint32_t *>(c+0xecc),caps);
-    if(encoded) {
+    if(cap) {
+     const uint32_t encoded=wexGTAnswer(cap); // wexgt=1 scales below Apple's request
      *frequency=encoded;
      __atomic_store_n(&tglHostRPSCap,caps,__ATOMIC_RELAXED);
      __atomic_store_n(&tglHostRPSLast,encoded,__ATOMIC_RELAXED);
@@ -1084,7 +1089,9 @@ uint32_t tglHostPMNotify(void *controller,uint32_t priority,uint32_t event,uint6
      // publisher thread call; the BOOT fingerprint still lands as record
      // zero because no producer records while the state is unresolved.
      wexRecResolve();
-     if(wexRecOn())wexRecRPS(*reinterpret_cast<uint32_t *>(c+0xec8),encoded,
+     // The recorder logs the cap: scaled answers change every few ms and would
+     // push the hang evidence out of its ring (WEXGTClock has the counters).
+     if(wexRecOn())wexRecRPS(*reinterpret_cast<uint32_t *>(c+0xec8),cap,
       __atomic_load_n(&tglHostRPSCalls,__ATOMIC_RELAXED));
      return 0;
     }
@@ -4917,6 +4924,7 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
 	if(checkKernelArgument("-wex-recorder"))wexRecArm();
+	if(XELP::tigerLakeGT2Device(xeProfile.identity))wexGTArm(); // wexgt=; caps, fuse and video-engine layout are TGL GT2's
 	// -wex-scanlineunmask owns 0x44050; the probe's write would fight it, so
 	// the probe is armed only without it (snapshots keep reading 0x44050).
 	if(checkKernelArgument("-wex-scanlineunmask"))wexUnmaskArm();
@@ -17159,6 +17167,275 @@ bool tglCSBSerialize(void *,void *,OSSerialize *serializer) {
 }
 }
 
+// wexgt=<bitmask> (kern_tgl_gtclock.hpp): i915 frequency scaling, media power
+// gating, or observation. No new hook into Apple's code: engine busy time comes
+// from the CSB events above, RPNSWREQ answers go through the existing pmNotify
+// route, and Apple's scheduler keeps writing 0xA008 with the value given here.
+// Interrupt paths only take the leaf lock, do arithmetic and write 0xA008, which
+// gen12 shadows (no forcewake, i915 gen12_shadowed_regs). Everything that needs
+// forcewake runs in one thread call, and only right after GPU activity, so an
+// idle GPU is never woken by this code.
+namespace {
+struct WEXGTState {
+ uint32_t args {}, ready {}, slowDue {}, needEnable {1}, rewriteDue {}, expectLoss {1}, initFailed {}, answered {};
+ IOSimpleLock *lock {};
+ thread_call_t call {};
+ TGLGTClock::Engine engine[TGLGTClock::Engines];
+ TGLGTClock::RPS rps;
+ uint64_t nextTick {}, lastSlow {}, out[TGLGTClock::Slots] {};
+#ifdef DEBUG
+ TGLGTClock::LogRecord log[1024] {};
+ uint64_t logged {};
+#endif
+} wexGT;
+constexpr uint64_t wexGTSlowNs=1000000000ULL;
+constexpr unsigned wexGTWakeGT=4, wexGTWakePark=6; // Apple's domain bits: 1 render, 2 media, 4 GT
+uint32_t wexGTRead(volatile uint8_t *bar,uint32_t reg) { return *reinterpret_cast<volatile uint32_t *>(bar+reg); }
+uint64_t wexGTRead64(volatile uint8_t *bar,uint32_t reg) { const uint64_t lo=wexGTRead(bar,reg);return static_cast<uint64_t>(wexGTRead(bar,reg+4))<<32|lo; }
+uint64_t wexGTMSR(uint32_t msr) { uint32_t lo,hi;asm volatile("rdmsr" : "=a"(lo),"=d"(hi) : "c"(msr));return static_cast<uint64_t>(hi)<<32|lo; } // 0x606 and 0x610 exist on every Tiger Lake; 0x601 is checked
+uint32_t wexGTCPU() { uint32_t a=1,b,c=0,d;asm volatile("cpuid" : "+a"(a),"=b"(b),"+c"(c),"=d"(d));return a; } // the real CPU, not the model macOS is told
+void wexGTWrite(volatile uint8_t *bar,uint32_t reg,uint32_t v) { *reinterpret_cast<volatile uint32_t *>(bar+reg)=v; }
+// Caller holds wexGT.lock (as for every helper below that takes 'now').
+void wexGTLog(TGLGTClock::LogKind kind,uint64_t now,uint32_t a=0,uint32_t b=0,uint32_t c=0) {
+#ifdef DEBUG
+ wexGT.log[wexGT.logged++%arrsize(wexGT.log)]={now,kind,static_cast<uint16_t>(wexGT.rps.cur),a,b,c};
+#endif
+}
+void wexGTRequest(volatile uint8_t *bar) {
+ wexGTWrite(bar,TGLGTClock::RPNSWREQ,TGLGTClock::frequency(wexGT.rps.last));
+ const auto m=TGLGTClock::mhz(wexGT.rps.last);
+ if(m>wexGT.out[TGLGTClock::MaxReqMHz])wexGT.out[TGLGTClock::MaxReqMHz]=m;
+}
+bool wexGTBusy() { for(auto &e : wexGT.engine)if(e.active)return true; return false; }
+// True when the timer has to be armed.
+bool wexGTUnpark(volatile uint8_t *bar,uint64_t now) {
+ if(!wexGT.rps.enabled || wexGT.rps.active)return false;
+ if(wexGT.rps.unpark(now))wexGTRequest(bar);
+ wexGT.nextTick=now+1000000;wexGTLog(TGLGTClock::LogUnpark,now,wexGT.rps.last);
+ return true;
+}
+void wexGTArmAt(uint64_t ns) {
+ uint64_t abs {};nanoseconds_to_absolutetime(ns,&abs);
+ thread_call_enter_delayed(wexGT.call,abs); // same clock as clock_get_uptime; interrupt-safe
+}
+// Under GT forcewake, at most once a second and only while the GPU works (or
+// right after a wake or reset): samples, RPS enable, and the media PG mask.
+void wexGTSlow(volatile uint8_t *bar,void *owner) {
+ using namespace TGLGTClock;
+ const uint32_t regs[] {RPNSWREQ,RC_VIDEO_FREQ,RP_CONTROL,RPSTAT1,PERF_LIMIT_REASONS,PG_ENABLE,MEDIA_PG_IDLE_HYSTERESIS,
+  RENDER_PG_IDLE_HYSTERESIS,VEBOX_VDBOX_DISABLE,RC_CONTROL,RC_STATE,GT_GFX_RC6,GT_CORE_STATUS,RP_IDLE_HYSTERSIS,PMINTRMSK,
+  RP_STATE_CAP,FREQ_INFO_REC};
+ static_assert(RegFreqInfo-RegA008+1==sizeof(regs)/sizeof(regs[0]),"sample order");
+ uint32_t v[arrsize(regs)];
+ tglCSBForceWake[0](owner,true,wexGTWakeGT);
+ const uint32_t ack=wexGTRead(bar,0x130044);
+ const bool awake=ack!=UINT32_MAX && (ack&3);
+ for(unsigned i=0;i<arrsize(regs);++i)v[i]=wexGTRead(bar,regs[i]);
+ const uint32_t pg=v[RegA210-RegA008],hyst=v[RegA0C4-RegA008],fuse=v[RegFuse-RegA008];
+ uint32_t mask=0,skip=PGNone,after=pg,hystAfter=hyst;bool wrote=false;
+ if(awake && (wexGT.args&ArgMediaPG)) {
+  mask=mediaMask(vcsFromFuse(fuse));
+  if(!mask)skip=PGFuse;
+  else if(fuse!=wexGTRead(bar,VEBOX_VDBOX_DISABLE))skip=PGFuseUnstable;
+  else if(pg==UINT32_MAX || hyst==UINT32_MAX)skip=PGRegister;
+  else if((pg&mask)!=mask || hyst!=MediaHysteresis) {
+   if(hyst!=MediaHysteresis)wexGTWrite(bar,MEDIA_PG_IDLE_HYSTERESIS,MediaHysteresis);
+   if((pg&mask)!=mask)wexGTWrite(bar,PG_ENABLE,pg|mask);
+   after=wexGTRead(bar,PG_ENABLE);hystAfter=wexGTRead(bar,MEDIA_PG_IDLE_HYSTERESIS);wrote=true;
+   if(after!=(pg|mask) || hystAfter!=MediaHysteresis)skip=PGReadback;
+  }
+ }
+ const bool rps=awake && (wexGT.args&ArgRPS) && tglOriginalPMNotify && !wexGT.initFailed;
+ const bool enable=rps && __atomic_exchange_n(&wexGT.needEnable,0U,__ATOMIC_ACQ_REL);
+ const uint64_t rapl[] {wexGTRead(bar,PACKAGE_POWER_SKU_UNIT),wexGTRead64(bar,PACKAGE_POWER_SKU),wexGTRead64(bar,PACKAGE_RAPL_LIMIT),
+  wexGTMSR(MSR_RAPL_POWER_UNIT),wexGTMSR(MSR_PKG_POWER_LIMIT),wexGTRead64(bar,VR_CURRENT_CONFIG),peakLimitMSR(wexGTCPU()) ? wexGTMSR(MSR_VR_CURRENT_CONFIG) : 0};
+ static_assert(MSRPeakLimit-RaplUnit+1==sizeof(rapl)/sizeof(rapl[0]),"power limit order");
+ const auto irq=IOSimpleLockLockDisableInterrupt(wexGT.lock);
+ const uint64_t now=wexRecNow();auto &o=wexGT.out;
+ ++o[Samples];
+ if(awake) {
+  // Whoever changes RP_CONTROL or the idle hysteresis owns them: count, do not restore.
+  if(o[FWOk] && (o[RegA024]!=v[RegA024-RegA008] || o[RegA070]!=v[RegA070-RegA008])) {
+   ++o[ControlChanges];wexGTLog(LogControl,now,static_cast<uint32_t>(o[RegA024]),v[RegA024-RegA008],v[RegA070-RegA008]);
+  }
+  ++o[FWOk];o[SampleNs]=now;
+  for(unsigned i=0;i<arrsize(regs);++i)o[RegA008+i]=v[i];
+  for(unsigned i=0;i<arrsize(rapl);++i)o[RaplUnit+i]=rapl[i];
+  const uint32_t act=mhz((v[RegRPSTAT-RegA008]>>11)&511);
+  if(act>o[MaxActMHz])o[MaxActMHz]=act;
+  wexGTLog(LogSample,now,v[RegRPSTAT-RegA008],v[RegLimit-RegA008],v[0]);
+ }
+ if(awake && (wexGT.args&ArgMediaPG)) {
+  if(!o[PGMask]) {o[PGBefore]=pg;o[HystBefore]=hyst;}
+  o[PGMask]=mask;o[PGAfter]=after;o[HystAfter]=hystAfter;o[PGSkipReason]=skip;
+  o[PGReadbackOk]=mask && !skip;
+  if(wrote) {
+   if(o[PGWrites]++ && !wexGT.expectLoss)++o[PGLost]; // not explained by a wake or reset
+   wexGT.expectLoss=0;wexGTLog(LogPG,now,pg,after,hystAfter);
+  }
+ }
+ if(rps) {
+  if(enable) {
+   if(!wexGT.rps.max && !wexGT.rps.init(v[RegStateCap-RegA008],v[RegFreqInfo-RegA008]))wexGT.initFailed=1;
+   else {
+    if(wexGT.rps.enable())wexGTRequest(bar);
+    ++o[Enables];wexGTLog(LogEnable,now,wexGT.rps.min,wexGT.rps.rpe,wexGT.rps.max);
+    if(wexGTBusy())wexGTUnpark(bar,now); // the caller arms the timer
+   }
+  } else if(wexGT.rewriteDue && wexGT.rps.enabled)wexGTRequest(bar);
+  wexGT.rewriteDue=0;
+ }
+ IOSimpleLockUnlockEnableInterrupt(wexGT.lock,irq);
+ tglCSBForceWake[0](owner,false,wexGTWakeGT);
+ if(!awake && enable)__atomic_store_n(&wexGT.needEnable,1U,__ATOMIC_RELEASE);
+}
+void wexGTRun(thread_call_param_t,thread_call_param_t) {
+ using namespace TGLGTClock;
+ auto bar=tglHostBase();auto owner=tglHost.owner;
+ if(!bar || !owner || !__atomic_load_n(&tglHost.startupDone,__ATOMIC_ACQUIRE))return; // the next CSB event retries
+ if(__atomic_exchange_n(&wexGT.slowDue,0U,__ATOMIC_ACQ_REL))wexGTSlow(bar,owner);
+ bool flush=false;uint64_t next=0;
+ auto irq=IOSimpleLockLockDisableInterrupt(wexGT.lock);
+ auto &rps=wexGT.rps;auto &o=wexGT.out;
+ if(rps.active) {
+  const uint64_t now=wexRecNow();
+  if(!wexGTBusy()) {flush=rps.park(now);wexGTLog(LogPark,now,rps.last,static_cast<uint32_t>(rps.lastAdj));}
+  else if(now>=wexGT.nextTick) {
+   // A context is running, so the GT is awake and 0xA008 is readable. The value
+   // answered last can still land late (Apple writes it after our return, or
+   // from the ring at a context switch): count that apart from real foreigners.
+   const uint32_t seen=wexGTRead(bar,RPNSWREQ);
+   if(seen && seen!=UINT32_MAX && requested(seen)!=rps.last) {
+    const bool stale=requested(seen)==wexGT.answered;
+    ++o[stale ? Stale : Foreign];if(!stale)o[ForeignLast]=seen;
+    wexGTLog(stale ? LogStale : LogForeign,now,seen,rps.last);
+    wexGTRequest(bar);
+   }
+   uint64_t busy[Engines];for(unsigned i=0;i<Engines;++i)busy[i]=wexGT.engine[i].busy(now);
+   const auto before=rps.cur;uint32_t interval=1;
+   if(rps.timer(busy,now,interval))wexGTRequest(bar);
+   wexGTLog(rps.cur>before ? LogUp : rps.cur<before ? LogDown : LogHold,now,before,rps.busyPct,interval);
+   wexGT.nextTick=now+interval*1000000ULL;
+  }
+  if(rps.active)next=wexGT.nextTick;
+ }
+ IOSimpleLockUnlockEnableInterrupt(wexGT.lock,irq);
+ if(flush) {
+  // intel_rps_park(): wake the device so the punit commits the lower request.
+  tglCSBForceWake[0](owner,true,wexGTWakePark);
+  irq=IOSimpleLockLockDisableInterrupt(wexGT.lock);
+  if(!rps.active) {wexGTRequest(bar);if(requested(wexGTRead(bar,RPNSWREQ))!=rps.last)++o[ParkReadbackBad];}
+  IOSimpleLockUnlockEnableInterrupt(wexGT.lock,irq);
+  tglCSBForceWake[0](owner,false,wexGTWakePark);
+ }
+ if(next)wexGTArmAt(next);
+}
+bool wexGTSerialize(void *,void *,OSSerialize *serializer) {
+ using namespace TGLGTClock;
+ uint64_t q[Slots];
+ const auto irq=IOSimpleLockLockDisableInterrupt(wexGT.lock);
+ const uint64_t now=wexRecNow();auto &r=wexGT.rps;
+ memcpy(q,wexGT.out,sizeof(q));
+ q[Flags]=wexGT.args|(r.enabled ? 16U : 0)|(wexGT.initFailed ? 32U : 0)|(tglOriginalPMNotify ? 0 : 64U)|(tglCSB12Enabled ? 0 : 256U);
+ q[CurFreq]=r.cur;q[LastFreq]=r.last;q[ReqMHz]=r.enabled ? mhz(r.last) : 0;q[Active]=r.active;
+ q[LastAdj]=static_cast<uint64_t>(static_cast<int64_t>(r.lastAdj));q[Interval]=r.pmInterval;
+ q[Ups]=r.ups;q[Downs]=r.downs;q[Parks]=r.parks;q[Unparks]=r.unparks;q[Ticks]=r.ticks;q[BusyPct]=r.busyPct;q[PowerMode]=r.mode;
+ q[Min]=r.min;q[RPe]=r.rpe;q[Max]=r.max;q[SoftMax]=r.maxSoft;q[BusyRCS]=wexGT.engine[0].busy(now);
+ IOSimpleLockUnlockEnableInterrupt(wexGT.lock,irq);
+#ifdef DEBUG
+ q[Flags]|=128U;
+#endif
+ q[Schema]=3;q[Now]=now;
+ // The other registers are from the last awake sample (SampleNs). These four
+ // are always-on mirrors and are read live; that does not wake the GT.
+ if(auto bar=__atomic_load_n(&tglHost.startupDone,__ATOMIC_ACQUIRE) ? tglHostBase() : nullptr) {
+  q[RegRPSTAT]=wexGTRead(bar,RPSTAT1);q[RegLimit]=wexGTRead(bar,PERF_LIMIT_REASONS);
+  q[RegRC6]=wexGTRead(bar,GT_GFX_RC6);q[RegCore]=wexGTRead(bar,GT_CORE_STATUS);
+ }
+ auto data=OSData::withBytes(q,sizeof(q));if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+#ifdef DEBUG
+// uint64_t total, then the records in storage order (oldest at total % 1024 once full).
+bool wexGTLogSerialize(void *,void *,OSSerialize *serializer) {
+ constexpr size_t size=sizeof(uint64_t)+sizeof(wexGT.log);
+ auto copy=static_cast<uint8_t *>(IOMalloc(size));if(!copy)return false;
+ const auto irq=IOSimpleLockLockDisableInterrupt(wexGT.lock);
+ memcpy(copy,&wexGT.logged,sizeof(uint64_t));memcpy(copy+sizeof(uint64_t),wexGT.log,sizeof(wexGT.log));
+ IOSimpleLockUnlockEnableInterrupt(wexGT.lock,irq);
+ auto data=OSData::withBytes(copy,size);IOFree(copy,size);if(!data)return false;
+ const bool ok=data->serialize(serializer);data->release();return ok;
+}
+#endif
+}
+// Thread context, before any hook is installed.
+static void wexGTArm() {
+ uint32_t args=0;
+ if(!PE_parse_boot_argn("wexgt",&args,sizeof(args)) || !(args&=TGLGTClock::ArgMask) || wexGT.ready)return;
+ wexGT.lock=IOSimpleLockAlloc();
+ wexGT.call=thread_call_allocate_with_options(wexGTRun,nullptr,THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+ auto root=IORegistryEntry::getRegistryRoot();
+ if(!wexGT.lock || !wexGT.call) {root->setProperty("WEXGTClock","no-lock-or-thread-call");return;}
+ wexGT.args=args;
+ if(auto live=OSSerializer::forTarget(nullptr,wexGTSerialize)) {root->setProperty("WEXGTClock",live);live->release();}
+#ifdef DEBUG
+ if(auto live=OSSerializer::forTarget(nullptr,wexGTLogSerialize)) {root->setProperty("WEXGTClockLog",live);live->release();}
+#endif
+ __atomic_store_n(&wexGT.ready,1U,__ATOMIC_RELEASE);
+}
+// pmNotify event 1: Apple asks which frequency to request. cap is the answer
+// without this feature (Apple's own request limited to the fused range).
+static uint32_t wexGTAnswer(uint32_t cap) {
+ if(!__atomic_load_n(&wexGT.ready,__ATOMIC_ACQUIRE) || !(wexGT.args&TGLGTClock::ArgRPS))return cap;
+ auto bar=tglHostBase();if(!bar)return cap;
+ bool arm=false;uint32_t answer=cap;
+ const auto irq=IOSimpleLockLockDisableInterrupt(wexGT.lock);
+ if(wexGT.rps.enabled) {
+  const uint64_t now=wexRecNow();
+  const auto top=wexGT.rps.maxSoft;
+  if(wexGT.rps.limit(TGLGTClock::requested(cap)))wexGTRequest(bar);
+  if(top!=wexGT.rps.maxSoft)wexGTLog(TGLGTClock::LogLimit,now,top,wexGT.rps.maxSoft);
+  arm=wexGTUnpark(bar,now); // __gt_unpark() precedes the submission
+  wexGT.answered=wexGT.rps.last;answer=TGLGTClock::frequency(wexGT.answered);
+  ++wexGT.out[TGLGTClock::Answers];
+ }
+ IOSimpleLockUnlockEnableInterrupt(wexGT.lock,irq);
+ if(arm)wexGTArmAt(wexGT.nextTick);
+ return answer;
+}
+// One consumed CSB event: is a context on this engine afterwards?
+static void wexGTContext(unsigned engine,bool busy) {
+ if(!__atomic_load_n(&wexGT.ready,__ATOMIC_ACQUIRE) || engine>=TGLGTClock::Engines)return;
+ auto bar=tglHostBase();if(!bar)return;
+ bool kick=false,arm=false;uint64_t at=0;
+ const auto irq=IOSimpleLockLockDisableInterrupt(wexGT.lock);
+ const uint64_t now=wexRecNow();auto &e=wexGT.engine[engine];
+ if(busy) {
+  e.in(now);arm=wexGTUnpark(bar,now);at=wexGT.nextTick;
+  if(!wexGT.lastSlow || now-wexGT.lastSlow>=wexGTSlowNs) {
+   wexGT.lastSlow=now;__atomic_store_n(&wexGT.slowDue,1U,__ATOMIC_RELEASE);kick=true;
+  }
+ } else if(e.active) {e.out(now);kick=wexGT.rps.active && !wexGTBusy();}
+ IOSimpleLockUnlockEnableInterrupt(wexGT.lock,irq);
+ if(kick)thread_call_enter(wexGT.call); // also re-arms the timer
+ else if(arm)wexGTArmAt(at);
+}
+// Before a streamer is reinitialised after a GPU reset or a wake.
+static void wexGTRestart(void *streamer,bool wake) {
+ if(!__atomic_load_n(&wexGT.ready,__ATOMIC_ACQUIRE))return;
+ const auto irq=IOSimpleLockLockDisableInterrupt(wexGT.lock);
+ const uint64_t now=wexRecNow();
+ for(unsigned i=0;i<TGLGTClock::Engines;++i)if(tglCSBEngines[i].streamer==streamer) {
+  wexGT.engine[i].out(now);
+  if(!wake)++wexGT.out[TGLGTClock::ResetsSeen];
+  else if(!i)++wexGT.out[TGLGTClock::WakesSeen];
+ }
+ wexGT.lastSlow=0;wexGT.expectLoss=1;wexGT.rewriteDue=1;
+ if(wake)__atomic_store_n(&wexGT.needEnable,1U,__ATOMIC_RELEASE);
+ wexGTLog(wake ? TGLGTClock::LogWake : TGLGTClock::LogReset,now);
+ IOSimpleLockUnlockEnableInterrupt(wexGT.lock,irq);
+}
+
 bool XE::installTGLCSB12(KernelPatcher &patcher,size_t index,mach_vm_address_t address,size_t size) {
  KernelPatcher::RouteRequest routes[] {
   {"__ZN26IGHardwareCommandStreamer54initEP22IOGraphicsAccelerator2P10IOWorkLoopP12IGScheduler510IGHwCsType",wrapTGLCSBInit,orgTGLCSBInit},
@@ -17261,11 +17538,13 @@ bool XE::wrapTGLCSBInit(void *streamer,void *owner,void *loop,void *scheduler,un
  return ok;
 }
 void XE::wrapTGLCSBWake(void *streamer) {
+ wexGTRestart(streamer,true);
  tglCSBInitialize(streamer);
  wexUnmaskKick(); // -wex-scanlineunmask: re-check 0x44050 after a GPU wake (thread call)
 }
 void XE::wrapTGLCSBReset(void *streamer) {
  wexHangOnReset(streamer); // -wex-recorder only; read-only snapshot before reinit
+ wexGTRestart(streamer,false);
  tglCSBInitialize(streamer);
  FunctionCast(wrapTGLCSBReset,callbackXE->orgTGLCSBReset)(streamer);
 }
@@ -17305,6 +17584,7 @@ void XE::wrapTGLCSBProcess(void *streamer,uint32_t flags) {
    case TGLCSB::Handler::ActiveToIdle: handler=3;break;
    default: return false;
   }
+  wexGTContext(io.engine,!event.to.idle()); // wexgt=; before a handler can submit more work
   // Original validators still run inside handlers. No manufactured legacy
   // flags, forced bank promotion, or pretend completion for unsupported waits.
   if (TGLCSB::nativeSemaphoreWait(event) &&
