@@ -1,4 +1,5 @@
 #include "kern_display13_color.hpp"
+#include "kern_tgl_vp_fix.hpp"
 #include <mach/clock.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOTimerEventSource.h>
@@ -4544,6 +4545,9 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	// This must precede tglLoadHDMIWiring, tglPrepareMMIOUC and TGL FIA reads.
 	auto physicalGPU = OSDynamicCast(IOPCIDevice, info->videoBuiltin);
 	selectProfile(XELP::deviceProfile(physicalGPU));
+	// -wex-tgl-vp-gen12 routes page validation, so it must be in place before any user process starts.
+	if(const auto e=XELP::deviceEntry(xeProfile.identity); e && e->family==XELP::Family::TigerLake)
+		tglVPFixProcessKernel(patcher);
     // ADLP_LOAD_ONLY_KERNEL: do not enter TGL MMIO/FIA, bootstrap or VM setup.
     const auto physicalEntry=XELP::deviceEntry(xeProfile.identity);
     adlpLoadOnly=physicalEntry && xeProfile.mobileDisplay13() &&
